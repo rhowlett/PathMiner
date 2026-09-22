@@ -1,0 +1,93 @@
+{
+  "session": 9,
+  "ai": "Claude",
+  "model": "Opus-4.8",
+  "speed": "not-applicable",
+  "effort": "high",
+  "status": "READY_FOR_REVIEW",
+  "base_commit": "bd1bfc88be6596a6511469cc7384716ae458eb44",
+  "final_commit": "09ad206",
+  "branch": "ai/session-09-claude-domain-contracts",
+  "patch_checksum": null,
+  "punch_items": [
+    {
+      "id": "ARCH-005",
+      "role": "closure owner",
+      "status": "implemented",
+      "evidence": "All seven contracts defined as immutable dataclasses in pathminer/models/{project,selection,scenario,result,job}.py with invariants and named errors; 60 contract tests pass (tests/test_domain_contracts.py). NOT marked closed: the exact Done-when clause is 'UI tabs exchange these objects rather than copying widget state', and no UI tabs exist yet (pathminer/ui/ is a stub; UI is built in Sessions 16-19). Recommend closure at the first UI session that exchanges these objects. Contradiction logged (see deviations)."
+    }
+  ],
+  "files": {
+    "added": [
+      "pathminer/models/project.py",
+      "pathminer/models/selection.py",
+      "pathminer/models/scenario.py",
+      "pathminer/models/result.py",
+      "pathminer/models/job.py",
+      "tests/test_domain_contracts.py",
+      "documents/adr/ADR-002.md"
+    ],
+    "modified": [],
+    "removed": []
+  },
+  "apis_changed": [
+    "NEW pathminer.models.project: ProjectContext, ProjectContextError",
+    "NEW pathminer.models.selection: SelectionModel, NetSelection, PairRef, PairRule, SelectionError",
+    "NEW pathminer.models.scenario: AnalysisProfile, AnalysisScenario, OverrideLevel, EffectiveValue, ScenarioError",
+    "NEW pathminer.models.result: AnalysisResult, Verdict, ReasonCode, Confidence, SolverReport, ResultError",
+    "NEW pathminer.models.job: JobState, JobStatus, JobError",
+    "No existing API changed; pathminer/models/__init__.py deliberately untouched (reserved export hub)."
+  ],
+  "schemas_changed": [],
+  "compatibility_consequences": [
+    "No runtime behavior changed: additive new modules only. tools/pcb_trace_resistance.py untouched.",
+    "SelectionModel field names/enum values mirror schema/pcb_net_selection.schema.json so a v0.13 net-selection JSON maps on without loss (Session 10 will bind the two).",
+    "Top-level convenience re-export (from pathminer.models import ...) is NOT yet provided; consumers import from submodule paths, which remain valid after the facade is added."
+  ],
+  "tests": [
+    {
+      "command": "python3 -m pytest -q tests/test_domain_contracts.py",
+      "exit_code": 0,
+      "result": "60 passed",
+      "runtime_seconds": 0.06
+    },
+    {
+      "command": "python3 -m pytest",
+      "exit_code": 0,
+      "result": "531 passed (was 471 pre-change; +60 new). No regressions; import-boundary guard (tests/test_import_boundaries.py) green for the new models modules.",
+      "runtime_seconds": 4.16
+    }
+  ],
+  "decisions": [
+    "Contracts are serialization-neutral: the five modules import only the standard library and sibling contracts; no json/csv/pickle/schema/file-I/O. Binding to draft-07 schemas and .pathminer/ storage is Session 10/11 (ADR-004/005). An AST regression test enforces this.",
+    "Every contract is a frozen dataclass with __post_init__ invariants and a module-specific named error (SelectionError/ScenarioError/ResultError/JobError/ProjectContextError), so tabs share one immutable instance without aliasing (ARCH-005 intent).",
+    "Type grouping into the 5 owned files: scenario.py holds AnalysisProfile+AnalysisScenario; result.py holds AnalysisResult+Verdict; supporting enums/records (PairRule, OverrideLevel/EffectiveValue, ReasonCode/Confidence/SolverReport, JobStatus) live beside the contract that uses them.",
+    "SelectionModel aligned field-for-field with the validated schema/pcb_net_selection.schema.json (select/ignore globs, per-net pairs rule, source, explicit_pairs 'A>B'); PairRule values are the exact schema tokens.",
+    "Verdict uses the S8.11 'at minimum' reason codes (PASS exclusive; failures ordered cause-first) as an extensible enum; later power sessions may add codes.",
+    "AnalysisResult carries the S7.5 fields (incl. input/tool/schema hashes and versions) but computes none of them; metrics/maps/breakdown are neutral mappings so no core formula/threshold is duplicated (acceptance gate).",
+    "JobState is an immutable snapshot advanced via advance() returning a new validated state; status/payload invariants prevent a snapshot from misreporting (SUCCEEDED needs result+no error; FAILED needs error+no result).",
+    "OverrideLevel is an IntEnum in ascending precedence so max() over contributing levels yields the S7.4 winner; EffectiveValue tags a resolved value with its source level."
+  ],
+  "assumptions": [
+    "Confidence is a label enum (high/medium/low) with no numeric thresholds; AnalysisResult defaults confidence to LOW (conservative) until the analysis layer sets it. Spec S7.5 requires a 'confidence label' but does not fix its levels.",
+    "SolverReport is an analysis-level summary distinct from core.network.TwoTerminalResult (raw two-terminal solve); kept separate rather than reusing, since S7.5 needs runtime/convergence/estimate-accuracy the core record does not carry. Not a formula duplication.",
+    "ProjectContext stores locations as strings and opens nothing; discovery/init/atomic-writes are Session 10/11, binding a live BoardSource is Session 16."
+  ],
+  "deviations": [
+    "ARCH-005 left 'implemented' though this session is its named closure owner. Reason: the exact Done-when clause is UI-level ('UI tabs exchange these objects rather than copying widget state') and no UI tabs exist yet in the package. Per Session Execution Rules (no closure without evidence for the exact Done-when) this cannot be closed here. This is a prompt-vs-Done-when contradiction; logged rather than guessed.",
+    "pathminer/models/__init__.py NOT edited to re-export the contracts. Reason: package export hubs are reserved for integration sessions (Rules S5); the top-level convenience-API slice of ADR-002 is deferred there. Submodule import paths are the documented interface meanwhile and stay valid after the facade lands."
+  ],
+  "known_issues": [
+    "Top-level convenience API (from pathminer.models import AnalysisResult, ...) not yet available; import from submodules until an integration session adds the __init__ re-exports.",
+    "No JSON (de)serialization or schema binding yet for these contracts — Session 10 must add versioned schemas and round-trip, importing v0.13 net-selection JSON into SelectionModel without loss."
+  ],
+  "dependent_session_impact": [
+    "Session 10 (schemas/defaults/migration): bind these contracts to versioned draft-07 schemas; generate defaults from schema; round-trip SelectionModel <-> pcb_net_selection.schema.json; serialize AnalysisResult (ADR-007).",
+    "Session 11 (project storage): persist ProjectContext / .pathminer/ discovery, run IDs, provenance, atomic writes.",
+    "Session 13 (headless runner/jobs): drive JobState via advance(); produce AnalysisResult from an AnalysisScenario.",
+    "Session 14 (report registry/renderers): render AnalysisResult/Verdict; reports consume immutable results (ADR-008).",
+    "Sessions 16-19 (UI): exchange these objects between tabs (this is where ARCH-005's Done-when is demonstrable -> recommend ARCH-005 closure there).",
+    "Session 25 (verdicts/margins): may extend ReasonCode with additional power-analysis codes."
+  ],
+  "recommended_next_action": "Coordinator review of the diff and handoff; on approval, integrate and open Session 10, carrying ARCH-005 as an open (implemented-not-closed) item to be closed at the first UI session that exchanges these contracts."
+}
