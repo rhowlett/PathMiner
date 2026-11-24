@@ -1,4 +1,4 @@
-# v0.1
+# v0.2
 """Contract tests for the shared domain state (ARCH-005, Session 09).
 
 Covers the seven contracts defined in ``pathminer.models``:
@@ -17,16 +17,26 @@ failures, and two regression guards specific to this session's promises:
 from __future__ import annotations
 
 import ast
+import copy
 import dataclasses
+import json
+import math
+import pickle
 from pathlib import Path
 
 import pytest
 
-from pathminer.models.job import JobError, JobState, JobStatus
+from pathminer.models.job import (
+    ALLOWED_TRANSITIONS,
+    JobError,
+    JobState,
+    JobStatus,
+)
 from pathminer.models.project import ProjectContext, ProjectContextError
 from pathminer.models.result import (
     AnalysisResult,
     Confidence,
+    EffectiveInput,
     ReasonCode,
     ResultError,
     SolverReport,
@@ -36,15 +46,22 @@ from pathminer.models.scenario import (
     AnalysisProfile,
     AnalysisScenario,
     EffectiveValue,
+    FabricationSettings,
+    HoleConvention,
+    LengthConvention,
     OverrideLevel,
+    ReportSections,
     ScenarioError,
 )
 from pathminer.models.selection import (
+    FrozenMap,
     NetSelection,
+    OperatingOverride,
     PairRef,
     PairRule,
     SelectionError,
     SelectionModel,
+    ZoneModel,
 )
 
 
@@ -52,7 +69,11 @@ from pathminer.models.selection import (
 # Shared fixtures
 # ---------------------------------------------------------------------------
 
-MODELS_DIR = Path(__file__).parent.parent / "pathminer" / "models"
+WORKSPACE = Path(__file__).parent.parent
+MODELS_DIR = WORKSPACE / "pathminer" / "models"
+CANONICAL_SELECTION = (
+    WORKSPACE / "ai_reference" / "kicad_project_example" / "net_selection_PACK.json"
+)
 CONTRACT_MODULES = ("project", "selection", "scenario", "result", "job")
 
 
@@ -103,42 +124,47 @@ def test_pairref_rejects_separator_in_name() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_net_selection_default_rule_is_all() -> None:
+def test_net_selection_default_rule_is_inherited() -> None:
+    # v0.13: a net entry without "pairs" inherits options.pairs.
     ns = NetSelection(net_name="GND")
-    assert ns.pairs is PairRule.ALL
+    assert ns.pairs is None
     assert ns.source == ""
     assert ns.explicit_pairs == ()
+    assert ns.pair_overrides == {}
 
 
-def test_net_selection_from_source_requires_source() -> None:
+def test_net_selection_from_source_without_source_is_representable() -> None:
+    # Schema-valid, and v0.13 falls back to the net's first terminal.
     ok = NetSelection(net_name="PWR", pairs=PairRule.FROM_SOURCE, source="U1.1")
     assert ok.source == "U1.1"
-    with pytest.raises(SelectionError, match="requires a source"):
-        NetSelection(net_name="PWR", pairs=PairRule.FROM_SOURCE)
+    bare = NetSelection(net_name="PWR", pairs=PairRule.FROM_SOURCE)
+    assert bare.source == ""
 
 
-def test_net_selection_explicit_requires_pairs() -> None:
+def test_net_selection_explicit_with_empty_list_is_representable() -> None:
     ok = NetSelection(
         net_name="PWR",
         pairs=PairRule.EXPLICIT,
         explicit_pairs=(PairRef("A.1", "B.1"),),
     )
     assert len(ok.explicit_pairs) == 1
-    with pytest.raises(SelectionError, match="requires at least one"):
-        NetSelection(net_name="PWR", pairs=PairRule.EXPLICIT)
+    # Schema-valid; v0.13 selects no pairs.
+    assert NetSelection(net_name="PWR", pairs=PairRule.EXPLICIT).explicit_pairs == ()
 
 
-def test_net_selection_rejects_mismatched_fields() -> None:
-    # source only valid with from-source
-    with pytest.raises(SelectionError, match="only valid with the 'from-source'"):
-        NetSelection(net_name="PWR", pairs=PairRule.ALL, source="U1.1")
-    # explicit_pairs only valid with explicit
-    with pytest.raises(SelectionError, match="only valid with"):
-        NetSelection(
-            net_name="PWR",
-            pairs=PairRule.FIRST_TWO,
-            explicit_pairs=(PairRef("A.1", "B.1"),),
-        )
+def test_net_selection_retains_fields_unused_by_its_rule() -> None:
+    # The schema allows source/explicit_pairs alongside any rule; v0.13
+    # ignores them for other rules. Lossless import keeps them.
+    ns = NetSelection(net_name="PWR", pairs=PairRule.ALL, source="U1.1",
+                      explicit_pairs=[PairRef("A.1", "B.1")])
+    assert ns.source == "U1.1"
+    assert ns.explicit_pairs == (PairRef("A.1", "B.1"),)
+
+
+def test_net_selection_rejects_unknown_rule_token() -> None:
+    assert NetSelection(net_name="P", pairs="first-two").pairs is PairRule.FIRST_TWO
+    with pytest.raises(SelectionError, match="pairs must be one of"):
+        NetSelection(net_name="P", pairs="every")
 
 
 def test_selection_model_rule_for_uses_override_then_default() -> None:
@@ -248,8 +274,11 @@ def test_analysis_profile_validates_ranges() -> None:
         AnalysisProfile(current_a=-1.0)
     with pytest.raises(ScenarioError, match="mesh_pitch_mm"):
         AnalysisProfile(mesh_pitch_mm=0.0)
-    with pytest.raises(ScenarioError, match="absolute zero"):
+    with pytest.raises(ScenarioError, match="ambient_c"):
         AnalysisProfile(ambient_c=-300.0)
+    # boundaries are inclusive/exclusive exactly as the schema states
+    assert AnalysisProfile(ambient_c=-273.15).ambient_c == -273.15
+    assert AnalysisProfile(current_a=0.0).current_a == 0.0
 
 
 def test_analysis_scenario_minimal() -> None:
@@ -346,13 +375,13 @@ def test_analysis_result_full() -> None:
 def test_analysis_result_rejects_bad_members() -> None:
     sc = _minimal_scenario()
     with pytest.raises(ResultError, match="run_id"):
-        AnalysisResult(run_id="", analysis_type="r", scenario=sc,
+        AnalysisResult(run_id="", analysis_type="resistance", scenario=sc,
                        verdict=Verdict((ReasonCode.PASS,)))
     with pytest.raises(ResultError, match="verdict must be"):
-        AnalysisResult(run_id="x", analysis_type="r", scenario=sc,
+        AnalysisResult(run_id="x", analysis_type="resistance", scenario=sc,
                        verdict=object())  # type: ignore[arg-type]
     with pytest.raises(ResultError, match="scenario must be"):
-        AnalysisResult(run_id="x", analysis_type="r", scenario=object(),  # type: ignore[arg-type]
+        AnalysisResult(run_id="x", analysis_type="resistance", scenario=object(),  # type: ignore[arg-type]
                        verdict=Verdict((ReasonCode.PASS,)))
 
 
@@ -492,3 +521,562 @@ def test_contracts_are_immutable(obj: object) -> None:
     assert field_names, "contract has no fields"
     with pytest.raises(dataclasses.FrozenInstanceError):
         setattr(obj, field_names[0], None)
+
+
+# ---------------------------------------------------------------------------
+# Review repair (coordinator CHANGES REQUESTED on 0e4a1ba) — regression tests
+# ---------------------------------------------------------------------------
+
+# --- 1. Genuine immutability: caller aliases and published-object mutation ---
+
+
+def test_selection_sequences_copied_from_caller_list() -> None:
+    patterns = ["PWR", "VBUS"]
+    sel = SelectionModel(select=patterns, ignore=["GND"])
+    patterns.append("LEAK")
+    assert sel.select == ("PWR", "VBUS")
+    assert isinstance(sel.select, tuple) and isinstance(sel.ignore, tuple)
+
+
+@pytest.mark.parametrize("bad", ["PWR", {"PWR"}, {"PWR": 1}, 5])
+def test_selection_sequences_reject_invalid_containers(bad: object) -> None:
+    with pytest.raises(SelectionError, match="must be a list or tuple"):
+        SelectionModel(select=bad)  # type: ignore[arg-type]
+
+
+def test_selection_nets_copied_and_read_only() -> None:
+    nets = {"PWR": NetSelection(net_name="PWR")}
+    sel = SelectionModel(nets=nets)
+    nets["GND"] = NetSelection(net_name="GND")
+    assert list(sel.nets) == ["PWR"]
+    with pytest.raises(TypeError):
+        sel.nets["GND"] = NetSelection(net_name="GND")  # type: ignore[index]
+    assert not hasattr(sel.nets, "update")
+
+
+def test_pair_overrides_copied_and_read_only() -> None:
+    overrides = {"A.1>B.1": OperatingOverride(current_a=2.0)}
+    ns = NetSelection(net_name="PWR", pair_overrides=overrides)
+    overrides["A.1>C.1"] = OperatingOverride(current_a=9.0)
+    assert list(ns.pair_overrides) == ["A.1>B.1"]
+    with pytest.raises(TypeError):
+        ns.pair_overrides["X>Y"] = OperatingOverride()  # type: ignore[index]
+
+
+def test_explicit_pairs_list_normalized_to_tuple() -> None:
+    pairs = [PairRef("A.1", "B.1")]
+    ns = NetSelection(net_name="P", pairs=PairRule.EXPLICIT, explicit_pairs=pairs)
+    pairs.append(PairRef("A.1", "C.1"))
+    assert ns.explicit_pairs == (PairRef("A.1", "B.1"),)
+
+
+def test_profile_thresholds_copied_and_read_only() -> None:
+    thresholds = {"imbalance_pct": 10.0}
+    prof = AnalysisProfile(thresholds=thresholds)
+    thresholds["imbalance_pct"] = 99.0
+    assert prof.thresholds["imbalance_pct"] == 10.0
+    with pytest.raises(TypeError):
+        prof.thresholds["imbalance_pct"] = 1.0  # type: ignore[index]
+
+
+def test_scenario_overrides_deep_frozen() -> None:
+    nested = {"window": [1.0, 2.0], "meta": {"k": [3]}}
+    sc = AnalysisScenario(analysis_type="r", selection=SelectionModel(),
+                          overrides=nested)
+    nested["window"].append(9.0)
+    nested["meta"]["k"].append(4)
+    nested["new"] = 1
+    assert sc.overrides["window"] == (1.0, 2.0)
+    assert sc.overrides["meta"]["k"] == (3,)
+    assert "new" not in sc.overrides
+    with pytest.raises(TypeError):
+        sc.overrides["meta"]["k2"] = 0  # type: ignore[index]
+
+
+def test_effective_value_value_deep_frozen() -> None:
+    payload = {"pins": ["U1.1", "U1.2"]}
+    ev = EffectiveValue(payload, OverrideLevel.PAIR_OVERRIDE)
+    payload["pins"].append("U1.3")
+    assert ev.value["pins"] == ("U1.1", "U1.2")
+    lst = [1, 2]
+    assert EffectiveValue(lst, OverrideLevel.PROFILE).value == (1, 2)
+    with pytest.raises(TypeError):
+        ev.value["pins"] = ()  # type: ignore[index]
+
+
+def test_result_breakdown_maps_metrics_deep_frozen() -> None:
+    row = {"edge": "trace", "segments": [0.1, 0.2]}
+    breakdown = [row]
+    maps = {"current_density": {"ref": "maps/j.npy", "shape": [10, 10]}}
+    metrics = {"r_path_ohm": 0.012}
+    r = AnalysisResult(
+        run_id="r", analysis_type="resistance", scenario=_minimal_scenario(),
+        verdict=Verdict((ReasonCode.PASS,)), metrics=metrics,
+        breakdown=breakdown, maps=maps,
+    )
+    row["segments"].append(9.9)
+    row["edge"] = "via"
+    breakdown.append({"edge": "leak"})
+    maps["current_density"]["shape"].append(1)
+    metrics["r_path_ohm"] = 99.0
+    assert r.breakdown == ({"edge": "trace", "segments": (0.1, 0.2)},)
+    assert r.maps["current_density"]["shape"] == (10, 10)
+    assert r.metrics == {"r_path_ohm": 0.012}
+    with pytest.raises(TypeError):
+        r.breakdown[0]["edge"] = "via"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        r.maps["current_density"]["ref"] = "x"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        r.metrics["r_path_ohm"] = 0.0  # type: ignore[index]
+
+
+@dataclasses.dataclass
+class _MutableThing:
+    x: int = 0
+
+
+@pytest.mark.parametrize("bad", [bytearray(b"x"), object(), _MutableThing()])
+def test_unsupported_nested_values_rejected(bad: object) -> None:
+    with pytest.raises(ScenarioError, match="unsupported type"):
+        AnalysisScenario(analysis_type="r", selection=SelectionModel(),
+                         overrides={"x": bad})
+    with pytest.raises(ResultError, match="unsupported type"):
+        AnalysisResult(run_id="r", analysis_type="resistance",
+                       scenario=_minimal_scenario(),
+                       verdict=Verdict((ReasonCode.PASS,)), maps={"m": [bad]})
+
+
+def test_non_string_mapping_keys_rejected() -> None:
+    with pytest.raises(ScenarioError, match="keys must be strings"):
+        AnalysisScenario(analysis_type="r", selection=SelectionModel(),
+                         overrides={1: "x"})  # type: ignore[dict-item]
+
+
+def test_frozen_map_value_semantics() -> None:
+    fm = FrozenMap({"a": 1, "b": (2,)})
+    assert fm == {"a": 1, "b": (2,)}
+    assert hash(fm) == hash(FrozenMap({"b": (2,), "a": 1}))
+    assert pickle.loads(pickle.dumps(fm)) == fm
+    assert copy.deepcopy(fm) == fm
+    with pytest.raises(AttributeError):
+        fm._data = {}  # type: ignore[misc]
+
+
+def test_contracts_with_containers_are_hashable_values() -> None:
+    sel = SelectionModel(select=["PWR"], nets={"PWR": NetSelection(
+        net_name="PWR", pair_overrides={"A>B": OperatingOverride(current_a=1.0)})})
+    r = AnalysisResult(
+        run_id="r", analysis_type="resistance",
+        scenario=AnalysisScenario(analysis_type="resistance", selection=sel,
+                                  overrides={"k": [1]}),
+        verdict=Verdict([ReasonCode.PASS]), breakdown=[{"a": 1}],
+    )
+    assert hash(r) == hash(copy.deepcopy(r))
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        OperatingOverride(),
+        FabricationSettings(),
+        ReportSections(),
+        EffectiveInput("current_a", EffectiveValue(1.0, OverrideLevel.PROFILE)),
+    ],
+)
+def test_new_contracts_are_frozen(obj: object) -> None:
+    name = dataclasses.fields(obj)[0].name
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(obj, name, None)
+
+
+# --- 2. Selection semantics and the canonical v0.13 file ---
+
+
+def test_rule_for_inherits_profile_default_when_net_rule_absent() -> None:
+    sel = SelectionModel(nets={"PWR": NetSelection(
+        net_name="PWR", pair_overrides={"A>B": OperatingOverride(current_a=2.0)})})
+    assert sel.rule_for("PWR", default=PairRule.FIRST_TWO) is PairRule.FIRST_TWO
+
+
+def test_override_lookup_matches_v013_forward_then_reverse() -> None:
+    fwd = OperatingOverride(voltage_v=5.0)
+    rev = OperatingOverride(current_a=3.0)
+    ns = NetSelection(net_name="N", pair_overrides={"A>B": fwd, "C>A": rev})
+    assert ns.override_for(PairRef("A", "B")) is fwd
+    # v0.13 V16: an override keyed B>A applies to the A>B pair.
+    assert ns.override_for(PairRef("A", "C")) is rev
+    assert ns.override_for(PairRef("A", "D")) is None
+    # empty forward entry falls through to the reverse one (v0.13 `or`)
+    ns2 = NetSelection(net_name="N", pair_overrides={
+        "A>B": OperatingOverride(), "B>A": rev})
+    assert ns2.override_for(PairRef("A", "B")) is rev
+    sel = SelectionModel(nets={"N": ns})
+    assert sel.override_for("N", PairRef("B", "A")) is fwd
+    assert sel.override_for("OTHER", PairRef("A", "B")) is None
+
+
+def test_operating_override_reports_overridden_keys() -> None:
+    po = OperatingOverride(voltage_v=8.0, current_a=8.0,
+                           zone_model="mesh", mesh_pitch_mm=0.125)
+    assert po.zone_model is ZoneModel.MESH
+    assert po.overridden == ("current_a", "mesh_pitch_mm", "voltage_v",
+                             "zone_model")
+    assert OperatingOverride().is_empty
+    # an explicit 0 A is an override, not "absent"
+    assert OperatingOverride(current_a=0.0).overridden == ("current_a",)
+    # voltage may be negative (schema places no bound on it)
+    assert OperatingOverride(voltage_v=-1.0).voltage_v == -1.0
+    with pytest.raises(SelectionError, match="zone_model"):
+        OperatingOverride(zone_model="wishful")
+
+
+def test_default_pair_rule_cannot_be_explicit() -> None:
+    assert AnalysisProfile(default_pair_rule="from-source").default_pair_rule \
+        is PairRule.FROM_SOURCE
+    with pytest.raises(ScenarioError, match="explicit"):
+        AnalysisProfile(default_pair_rule=PairRule.EXPLICIT)
+
+
+def test_fabrication_and_report_enums_and_types() -> None:
+    fab = FabricationSettings(plating_um=18.0, hole_convention="finished",
+                              length_convention="outer", outer_plating_adds=False)
+    assert fab.hole_convention is HoleConvention.FINISHED
+    assert fab.length_convention is LengthConvention.OUTER
+    with pytest.raises(ScenarioError, match="hole_convention"):
+        FabricationSettings(hole_convention="drill")
+    with pytest.raises(ScenarioError, match="outer_plating_adds"):
+        FabricationSettings(outer_plating_adds=1)  # type: ignore[arg-type]
+    with pytest.raises(ScenarioError, match="detail"):
+        ReportSections(detail="yes")  # type: ignore[arg-type]
+
+
+def _represent_canonical(doc: dict) -> AnalysisScenario:
+    """Test-only projection of a v0.13 selection document onto the contracts.
+
+    This is NOT the JSON migration (that is Session 10); it only proves every
+    setting has an explicit, typed home in the domain contracts.
+    """
+    opts = doc.get("options", {})
+    profile = AnalysisProfile(
+        fabrication=FabricationSettings(
+            plating_um=opts.get("plating_um"),
+            hole_convention=opts.get("hole_convention"),
+            length_convention=opts.get("length_convention"),
+            outer_plating_adds=opts.get("outer_plating_adds"),
+        ),
+        ambient_c=opts.get("ambient_c"),
+        source_voltage_v=opts.get("signal_voltage_v"),
+        current_a=opts.get("current_a"),
+        zone_model=opts.get("zone_model"),
+        mesh_pitch_mm=opts.get("mesh_pitch_mm"),
+        default_pair_rule=opts.get("pairs"),
+        max_pairs_warn=opts.get("max_pairs_warn"),
+        report=ReportSections(**opts.get("sections", {})),
+    )
+    nets = {
+        name: NetSelection(
+            net_name=name,
+            pairs=cfg.get("pairs"),
+            source=cfg.get("source", ""),
+            explicit_pairs=[PairRef.parse(p) for p in cfg.get("explicit_pairs", [])],
+            pair_overrides={k: OperatingOverride(**v)
+                            for k, v in cfg.get("pair_overrides", {}).items()},
+        )
+        for name, cfg in doc.get("nets", {}).items()
+    }
+    selection = SelectionModel(select=doc.get("select", []),
+                               ignore=doc.get("ignore", []), nets=nets)
+    return AnalysisScenario(analysis_type="resistance", selection=selection,
+                            profile=profile)
+
+
+def _project_back(sc: AnalysisScenario) -> dict:
+    """Read the contracts back into v0.13 shape, emitting only set values."""
+    def present(**kw: object) -> dict:
+        return {k: (v.value if hasattr(v, "value") else v)
+                for k, v in kw.items() if v is not None}
+
+    p, f = sc.profile, sc.profile.fabrication
+    options = present(
+        plating_um=f.plating_um, hole_convention=f.hole_convention,
+        length_convention=f.length_convention,
+        outer_plating_adds=f.outer_plating_adds, zone_model=p.zone_model,
+        mesh_pitch_mm=p.mesh_pitch_mm, ambient_c=p.ambient_c,
+        current_a=p.current_a, signal_voltage_v=p.source_voltage_v,
+        pairs=p.default_pair_rule, max_pairs_warn=p.max_pairs_warn,
+    )
+    sections = present(**{fl.name: getattr(p.report, fl.name)
+                          for fl in dataclasses.fields(p.report)})
+    if sections:
+        options["sections"] = sections
+    nets = {}
+    for name, ns in sc.selection.nets.items():
+        entry = present(pairs=ns.pairs)
+        if ns.source:
+            entry["source"] = ns.source
+        if ns.explicit_pairs:
+            entry["explicit_pairs"] = [str(x) for x in ns.explicit_pairs]
+        if ns.pair_overrides:
+            entry["pair_overrides"] = {
+                k: present(**{fl.name: getattr(po, fl.name)
+                              for fl in dataclasses.fields(po)})
+                for k, po in ns.pair_overrides.items()}
+        nets[name] = entry
+    return {"select": list(sc.selection.select),
+            "ignore": list(sc.selection.ignore),
+            "options": options, "nets": nets}
+
+
+def test_canonical_selection_file_settings_are_representable() -> None:
+    doc = json.loads(CANONICAL_SELECTION.read_text(encoding="utf-8"))
+    sc = _represent_canonical(doc)
+
+    # Lossless: every select/ignore/options/nets value comes back unchanged.
+    expected = {k: doc[k] for k in ("select", "ignore", "options", "nets")}
+    assert _project_back(sc) == expected
+
+    # And the distinct values the review names are individually retained.
+    net = sc.selection.nets["/Reference Design/PACK_P"]
+    assert net.pairs is PairRule.FROM_SOURCE and net.source == "JP1.B"
+    currents = {po.current_a for po in net.pair_overrides.values()}
+    assert currents == {2.0, 8.0, 0.0001}
+    assert {po.voltage_v for po in net.pair_overrides.values()} == {8.0}
+    r8 = net.override_for(PairRef("JP1.B", "R8.1"))
+    assert r8 is not None and r8.zone_model is ZoneModel.MESH
+    assert r8.mesh_pitch_mm == 0.125
+    assert net.override_for(PairRef("JP1.B", "C15.1")).zone_model is None
+    prof = sc.profile
+    assert prof.zone_model is ZoneModel.LADDER and prof.mesh_pitch_mm == 0.125
+    assert prof.current_a == 1.0 and prof.source_voltage_v == 3.3
+    assert prof.ambient_c == 25.0
+    assert prof.fabrication == FabricationSettings(
+        plating_um=18.0, hole_convention=HoleConvention.BIT,
+        length_convention=LengthConvention.CENTRE, outer_plating_adds=True)
+    assert prof.report == ReportSections(True, True, True, True, True, True)
+    # options.pairs absent in the file -> not invented
+    assert prof.default_pair_rule is None
+    assert sc.selection.rule_for("/Reference Design/PACK_P") is PairRule.FROM_SOURCE
+
+
+# --- 3. AnalysisResult payload: margins, units, effective-input provenance ---
+
+
+def test_result_margins_units_and_effective_inputs() -> None:
+    pair = PairRef("JP1.B", "R8.1")
+    r = AnalysisResult(
+        run_id="r", analysis_type="resistance", scenario=_minimal_scenario(),
+        verdict=Verdict((ReasonCode.PASS,)),
+        metrics={"r_path": 0.01, "t_rise": 4.0},
+        margins={"thermal_margin_pct": 35.0},
+        units={"r_path": "ohm", "t_rise": "K", "thermal_margin_pct": "%"},
+        effective_inputs=[
+            EffectiveInput("current_a", EffectiveValue(1.0, OverrideLevel.PROFILE)),
+            EffectiveInput("current_a", EffectiveValue(8.0, OverrideLevel.PAIR_OVERRIDE),
+                           net="PACK_P", pair=pair),
+            EffectiveInput("zone_model", EffectiveValue("mesh", OverrideLevel.PAIR_OVERRIDE),
+                           net="PACK_P", pair=pair),
+        ],
+        tool_hash="t", schema_hash="s",
+    )
+    assert r.margins["thermal_margin_pct"] == 35.0
+    assert r.effective("current_a").value == 1.0
+    assert r.effective("current_a", net="PACK_P", pair=pair) == EffectiveValue(
+        8.0, OverrideLevel.PAIR_OVERRIDE)
+    assert r.effective("zone_model") is None
+    assert isinstance(r.effective_inputs, tuple)
+
+
+def test_result_effective_inputs_invariants() -> None:
+    ev = EffectiveValue(1.0, OverrideLevel.PROFILE)
+    with pytest.raises(ResultError, match="must not repeat"):
+        AnalysisResult(run_id="r", analysis_type="resistance",
+                       scenario=_minimal_scenario(),
+                       verdict=Verdict((ReasonCode.PASS,)),
+                       effective_inputs=[EffectiveInput("i", ev),
+                                         EffectiveInput("i", ev)])
+    with pytest.raises(ResultError, match="must name its net"):
+        EffectiveInput("i", ev, pair=PairRef("A", "B"))
+    with pytest.raises(ResultError, match="EffectiveInput values"):
+        AnalysisResult(run_id="r", analysis_type="resistance",
+                       scenario=_minimal_scenario(),
+                       verdict=Verdict((ReasonCode.PASS,)),
+                       effective_inputs=[ev])  # type: ignore[list-item]
+
+
+def test_result_units_must_name_a_metric_or_margin() -> None:
+    with pytest.raises(ResultError, match="names no metric"):
+        AnalysisResult(run_id="r", analysis_type="resistance",
+                       scenario=_minimal_scenario(),
+                       verdict=Verdict((ReasonCode.PASS,)), units={"ghost": "V"})
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf, "1.0", True, None])
+def test_result_numbers_must_be_finite_reals(bad: object) -> None:
+    base = dict(run_id="r", analysis_type="resistance",
+                scenario=_minimal_scenario(), verdict=Verdict((ReasonCode.PASS,)))
+    with pytest.raises(ResultError):
+        AnalysisResult(**base, metrics={"m": bad})
+    with pytest.raises(ResultError):
+        AnalysisResult(**base, margins={"m": bad})
+    if bad is not None:
+        with pytest.raises(ResultError):
+            AnalysisResult(**base, voltage_margin_pct=bad)
+        with pytest.raises(ResultError):
+            AnalysisResult(**base, representative_ohms=bad)
+
+
+def test_result_resistances_non_negative() -> None:
+    base = dict(run_id="r", analysis_type="resistance",
+                scenario=_minimal_scenario(), verdict=Verdict((ReasonCode.PASS,)))
+    assert AnalysisResult(**base, network_equivalent_ohms=0.0)
+    with pytest.raises(ResultError, match="network_equivalent_ohms"):
+        AnalysisResult(**base, network_equivalent_ohms=-1e-9)
+
+
+# --- 4. Invariants: verdicts, analysis type, job lifecycle, physical inputs ---
+
+
+def test_verdict_list_with_sole_pass_reports_passed() -> None:
+    v = Verdict([ReasonCode.PASS])  # type: ignore[arg-type]
+    assert v.passed is True
+    assert v.reasons == (ReasonCode.PASS,)
+
+
+@pytest.mark.parametrize("bad", ["PASS", {ReasonCode.PASS}, ReasonCode.PASS])
+def test_verdict_rejects_non_sequence_reasons(bad: object) -> None:
+    with pytest.raises(ResultError):
+        Verdict(bad)  # type: ignore[arg-type]
+
+
+def test_verdict_rejects_tokens_and_duplicates() -> None:
+    with pytest.raises(ResultError, match="ReasonCode"):
+        Verdict(["PASS"])  # type: ignore[list-item]
+    with pytest.raises(ResultError, match="must not repeat"):
+        Verdict([ReasonCode.FAIL_VOLTAGE, ReasonCode.FAIL_VOLTAGE])
+
+
+def test_result_analysis_type_must_match_scenario() -> None:
+    with pytest.raises(ResultError, match="does not match"):
+        AnalysisResult(run_id="r", analysis_type="power",
+                       scenario=_minimal_scenario(),
+                       verdict=Verdict((ReasonCode.PASS,)))
+
+
+def _other_scenario_result() -> AnalysisResult:
+    other = AnalysisScenario(analysis_type="resistance",
+                             selection=SelectionModel(select=("OTHER",)))
+    return AnalysisResult(run_id="r2", analysis_type="resistance",
+                          scenario=other, verdict=Verdict((ReasonCode.PASS,)))
+
+
+def test_succeeded_job_result_must_match_job_scenario() -> None:
+    with pytest.raises(JobError, match="job's scenario"):
+        JobState(job_id="j", scenario=_minimal_scenario(),
+                 status=JobStatus.SUCCEEDED, progress=1.0,
+                 result=_other_scenario_result())
+    running = JobState(job_id="j", scenario=_minimal_scenario(),
+                       status=JobStatus.RUNNING)
+    with pytest.raises(JobError, match="job's scenario"):
+        running.advance(JobStatus.SUCCEEDED, result=_other_scenario_result())
+    # an equal-valued scenario built separately is the same scenario
+    equal = JobState(job_id="j", scenario=_minimal_scenario(),
+                     status=JobStatus.SUCCEEDED, progress=1.0,
+                     result=_pass_result())
+    assert equal.result is not None
+
+
+def test_job_rejects_running_to_pending() -> None:
+    running = JobState(job_id="j", scenario=_minimal_scenario(),
+                       status=JobStatus.RUNNING)
+    with pytest.raises(JobError, match="illegal job transition running -> pending"):
+        running.advance(JobStatus.PENDING)
+
+
+def test_job_rejects_pending_to_succeeded() -> None:
+    job = JobState(job_id="j", scenario=_minimal_scenario())
+    with pytest.raises(JobError, match="pending -> succeeded"):
+        job.advance(JobStatus.SUCCEEDED, result=_pass_result())
+
+
+def test_job_allowed_transitions() -> None:
+    job = JobState(job_id="j", scenario=_minimal_scenario())
+    assert job.advance(JobStatus.FAILED, error="bad input").status is JobStatus.FAILED
+    assert job.advance(JobStatus.CANCELLED).status is JobStatus.CANCELLED
+    running = job.advance(JobStatus.RUNNING)
+    again = running.advance(JobStatus.RUNNING, progress=0.7)
+    assert again.progress == 0.7
+    assert running.advance(JobStatus.CANCELLED).is_terminal
+    for terminal in (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED):
+        assert ALLOWED_TRANSITIONS[terminal] == frozenset()
+    with pytest.raises(TypeError):
+        ALLOWED_TRANSITIONS[JobStatus.RUNNING] = frozenset()  # type: ignore[index]
+
+
+def test_job_advance_rejects_non_status() -> None:
+    job = JobState(job_id="j", scenario=_minimal_scenario())
+    with pytest.raises(JobError, match="status must be a JobStatus"):
+        job.advance("running")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, True, "0.5", None])
+def test_job_progress_must_be_finite_real(bad: object) -> None:
+    with pytest.raises(JobError, match="progress"):
+        JobState(job_id="j", scenario=_minimal_scenario(), progress=bad)  # type: ignore[arg-type]
+
+
+NON_FINITE_OR_WRONG_TYPE = [math.nan, math.inf, -math.inf, "1.0", True]
+
+
+@pytest.mark.parametrize("field_name", ["ambient_c", "source_voltage_v",
+                                        "current_a", "mesh_pitch_mm",
+                                        "max_pairs_warn"])
+@pytest.mark.parametrize("bad", NON_FINITE_OR_WRONG_TYPE)
+def test_profile_rejects_non_finite_physical_inputs(field_name: str, bad: object) -> None:
+    with pytest.raises(ScenarioError, match=field_name):
+        AnalysisProfile(**{field_name: bad})
+
+
+@pytest.mark.parametrize("field_name", ["voltage_v", "current_a", "mesh_pitch_mm"])
+@pytest.mark.parametrize("bad", NON_FINITE_OR_WRONG_TYPE)
+def test_operating_override_rejects_non_finite(field_name: str, bad: object) -> None:
+    with pytest.raises(SelectionError, match=field_name):
+        OperatingOverride(**{field_name: bad})
+
+
+@pytest.mark.parametrize("bad", NON_FINITE_OR_WRONG_TYPE)
+def test_fabrication_and_thresholds_reject_non_finite(bad: object) -> None:
+    with pytest.raises(ScenarioError, match="plating_um"):
+        FabricationSettings(plating_um=bad)  # type: ignore[arg-type]
+    with pytest.raises(ScenarioError, match="thresholds"):
+        AnalysisProfile(thresholds={"imbalance_pct": bad})
+
+
+@pytest.mark.parametrize("bad", NON_FINITE_OR_WRONG_TYPE)
+def test_solver_report_rejects_non_finite(bad: object) -> None:
+    with pytest.raises(ResultError, match="runtime_s"):
+        SolverReport(runtime_s=bad)  # type: ignore[arg-type]
+    with pytest.raises(ResultError, match="estimate_accuracy"):
+        SolverReport(estimate_accuracy=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", [2.5, 2.0, True, "3", math.nan])
+def test_solver_graph_counts_must_be_integers(bad: object) -> None:
+    with pytest.raises(ResultError, match="node_count"):
+        SolverReport(node_count=bad)  # type: ignore[arg-type]
+    with pytest.raises(ResultError, match="edge_count"):
+        SolverReport(edge_count=bad)  # type: ignore[arg-type]
+
+
+def test_physical_input_boundaries() -> None:
+    assert SolverReport(node_count=0, edge_count=0, runtime_s=0.0).node_count == 0
+    assert AnalysisProfile(mesh_pitch_mm=1e-6).mesh_pitch_mm == 1e-6
+    assert AnalysisProfile(max_pairs_warn=1).max_pairs_warn == 1
+    assert AnalysisProfile(source_voltage_v=-5.0).source_voltage_v == -5.0
+    with pytest.raises(ScenarioError, match="max_pairs_warn"):
+        AnalysisProfile(max_pairs_warn=0.999)
+    with pytest.raises(ScenarioError, match="plating_um"):
+        FabricationSettings(plating_um=0.0)
+    with pytest.raises(SelectionError, match="current_a"):
+        OperatingOverride(current_a=-0.001)
+    with pytest.raises(SelectionError, match="mesh_pitch_mm"):
+        OperatingOverride(mesh_pitch_mm=0.0)

@@ -1,4 +1,4 @@
-# v0.1
+# v0.2
 """pathminer.models.project — the shared project context (ARCH-005).
 
 `ProjectContext` is the ambient handle every layer resolves work against: which
@@ -78,6 +78,10 @@ class ProjectContext:
             raise ProjectContextError(
                 "project_dir must be a non-empty string when provided, or None"
             )
+        if not isinstance(self.board_name, str):
+            raise ProjectContextError("board_name must be a string")
+        if self.tool_version is not None and not isinstance(self.tool_version, str):
+            raise ProjectContextError("tool_version must be a string or None")
 
     @property
     def has_project_storage(self) -> bool:

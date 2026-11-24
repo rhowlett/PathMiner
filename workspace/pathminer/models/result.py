@@ -1,4 +1,4 @@
-# v0.1
+# v0.2
 """pathminer.models.result — analysis result and verdict (ARCH-005).
 
 Two contracts:
@@ -16,12 +16,14 @@ Two contracts:
 This is a serialization-neutral value object: no JSON, no hashing, no I/O. It
 carries the *fields* S7.5 enumerates (including the input/tool/schema hashes and
 versions) but computes none of them; the analysis layer fills it and the
-storage layer serializes it. Metrics, maps, and breakdowns are held as neutral
-mappings/tuples so this contract never re-implements a formula that belongs to
-the electrical core (acceptance gate: "No duplicated formula/state source").
+storage layer serializes it. Metrics, margins, maps, and breakdowns are held as
+deep-frozen neutral mappings/tuples so this contract never re-implements a
+formula that belongs to the electrical core (acceptance gate: "No duplicated
+formula/state source").
 
 Layer contract (ARCH-002): imports the standard library and the sibling
-`pathminer.models.scenario` contract only. No Qt, wx, KiCad, or file I/O.
+`pathminer.models.selection` / `pathminer.models.scenario` contracts only. No
+Qt, wx, KiCad, or file I/O.
 """
 
 from __future__ import annotations
@@ -30,7 +32,13 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Mapping, Optional, Tuple
 
-from pathminer.models.scenario import AnalysisScenario
+from pathminer.models.scenario import AnalysisScenario, EffectiveValue
+from pathminer.models.selection import (
+    PairRef,
+    check_real,
+    freeze_map,
+    freeze_tuple,
+)
 
 __all__ = [
     "ResultError",
@@ -38,6 +46,7 @@ __all__ = [
     "Confidence",
     "Verdict",
     "SolverReport",
+    "EffectiveInput",
     "AnalysisResult",
 ]
 
@@ -76,10 +85,14 @@ class Confidence(str, Enum):
 class Verdict:
     """The engineering verdict: reason codes in causal order (S8.11).
 
+    ``reasons`` accepts a list or tuple of `ReasonCode` members and is
+    normalized to a tuple, so ``Verdict([PASS]).passed`` is ``True``.
+
     Invariants:
 
     - at least one reason code is present (a verdict with no reason is not a
       verdict);
+    - each code appears at most once (order is causal, repetition is noise);
     - ``PASS`` is exclusive — it means demand delivered and the voltage
       requirement met, so it cannot coexist with any failure/error code.
 
@@ -90,15 +103,21 @@ class Verdict:
     reasons: Tuple[ReasonCode, ...]
 
     def __post_init__(self) -> None:
-        if not self.reasons:
+        reasons = freeze_tuple(self.reasons, ResultError, "verdict reasons")
+        if not reasons:
             raise ResultError("a verdict must carry at least one reason code")
-        if not all(isinstance(r, ReasonCode) for r in self.reasons):
+        if not all(isinstance(r, ReasonCode) for r in reasons):
             raise ResultError("verdict reasons must all be ReasonCode values")
-        if ReasonCode.PASS in self.reasons and len(self.reasons) != 1:
+        if len(set(reasons)) != len(reasons):
+            raise ResultError(
+                f"verdict reasons must not repeat (got {[r.value for r in reasons]})"
+            )
+        if ReasonCode.PASS in reasons and len(reasons) != 1:
             raise ResultError(
                 "PASS is exclusive: it cannot appear alongside other reason "
-                f"codes (got {[r.value for r in self.reasons]})"
+                f"codes (got {[r.value for r in reasons]})"
             )
+        object.__setattr__(self, "reasons", reasons)
 
     @property
     def passed(self) -> bool:
@@ -111,6 +130,15 @@ class Verdict:
         return self.reasons[0]
 
 
+def _check_count(value: Any, label: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ResultError(f"{label} must be an integer, not {type(value).__name__}")
+    if value < 0:
+        raise ResultError(f"{label} must be non-negative when set")
+
+
 @dataclass(frozen=True)
 class SolverReport:
     """Solver metadata for a result (project specification S7.5: "solver
@@ -120,7 +148,9 @@ class SolverReport:
     two-terminal solve output; this is the analysis-level summary a result
     carries for reporting. All fields are optional so a result from an analysis
     that never solved a network (e.g. an ``ERROR_INCOMPLETE`` early exit) can
-    still be well-formed.
+    still be well-formed. Graph counts are non-negative ``int`` (``bool`` and
+    floats rejected); ``runtime_s`` is finite and non-negative;
+    ``estimate_accuracy`` is finite (its scale is the solver layer's).
     """
 
     backend: Optional[str] = None
@@ -131,12 +161,70 @@ class SolverReport:
     estimate_accuracy: Optional[float] = None
 
     def __post_init__(self) -> None:
-        for label in ("node_count", "edge_count"):
-            value = getattr(self, label)
-            if value is not None and value < 0:
-                raise ResultError(f"{label} must be non-negative when set")
-        if self.runtime_s is not None and self.runtime_s < 0:
-            raise ResultError("runtime_s must be non-negative when set")
+        if self.backend is not None and not isinstance(self.backend, str):
+            raise ResultError("backend must be a string or None")
+        _check_count(self.node_count, "node_count")
+        _check_count(self.edge_count, "edge_count")
+        if self.converged is not None and not isinstance(self.converged, bool):
+            raise ResultError("converged must be a bool or None")
+        check_real(self.runtime_s, ResultError, "runtime_s", minimum=0.0)
+        check_real(self.estimate_accuracy, ResultError, "estimate_accuracy")
+
+
+@dataclass(frozen=True)
+class EffectiveInput:
+    """One effective input of a run and the override level that supplied it.
+
+    S7.4: "the effective result shall identify which level supplied each
+    value." Inputs vary by scope in v0.13 (a pair override changes one pair's
+    current, voltage, or zone model), so each entry names its scope:
+
+    - ``net == ""`` and ``pair is None`` — run-wide;
+    - ``net`` set, ``pair is None`` — applies to that net;
+    - ``net`` and ``pair`` set — applies to that pair on that net.
+
+    ``name`` is the input key (e.g. ``"current_a"``, ``"zone_model"``) and
+    ``effective`` the resolved `EffectiveValue` (value + `OverrideLevel`).
+    """
+
+    name: str
+    effective: EffectiveValue
+    net: str = ""
+    pair: Optional[PairRef] = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ResultError("effective input name must be a non-empty string")
+        if not isinstance(self.effective, EffectiveValue):
+            raise ResultError("effective must be an EffectiveValue")
+        if not isinstance(self.net, str):
+            raise ResultError("effective input net must be a string")
+        if self.pair is not None:
+            if not isinstance(self.pair, PairRef):
+                raise ResultError("effective input pair must be a PairRef or None")
+            if not self.net.strip():
+                raise ResultError("a pair-scoped effective input must name its net")
+
+    @property
+    def key(self) -> Tuple[str, str, Optional[PairRef]]:
+        """The ``(net, pair, name)`` identity; unique within a result."""
+        return (self.net, self.pair, self.name)
+
+
+def _check_str_tuple(obj: Any, label: str) -> None:
+    values = freeze_tuple(getattr(obj, label), ResultError, label)
+    if not all(isinstance(v, str) for v in values):
+        raise ResultError(f"{label} entries must be strings")
+    object.__setattr__(obj, label, values)
+
+
+def _check_number_map(obj: Any, label: str) -> None:
+    values = freeze_map(getattr(obj, label), ResultError, label)
+    for key, value in values.items():
+        if not key.strip():
+            raise ResultError(f"{label} names must be non-empty")
+        check_real(value, ResultError, f"{label}[{key!r}]", optional=False)
+    object.__setattr__(obj, label, values)
 
 
 @dataclass(frozen=True)
@@ -147,25 +235,38 @@ class AnalysisResult:
     default to empty so a minimal but valid result (e.g. an early
     ``ERROR_INCOMPLETE``) can be constructed without inventing metrics.
 
-    Fields (mapping to S7.5):
+    S7.5 bullet → field:
 
-    - ``run_id`` / ``analysis_type`` — stable run ID and analysis type.
-    - ``scenario`` — the selection-and-scenario snapshot the run used.
-    - ``verdict`` — the engineering `Verdict`.
-    - ``metrics`` — electrical and thermal metrics (neutral name→value map).
-    - ``voltage_margin_pct`` / ``delivered_pct`` — the two named margins from
-      S8.11; further analysis-specific margins go in ``margins``.
-    - ``representative_ohms`` / ``network_equivalent_ohms`` — representative
-      route and network-equivalent values where applicable.
-    - ``breakdown`` — per-edge/branch rows (neutral mappings).
-    - ``maps`` — named references to map arrays (the arrays live elsewhere;
-      this holds references, per S7.5).
-    - ``warnings`` / ``assumptions`` / ``limitations`` — advisory text.
-    - ``confidence`` — the model-confidence label (defaults conservatively to
-      ``LOW`` until the analysis layer sets it).
-    - ``solver`` — solver metadata (`SolverReport`).
-    - ``input_hash`` / ``tool_version`` / ``schema_version`` — input/tool/schema
-      hashes and versions (filled by the analysis/storage layers).
+    - Stable run ID and analysis type → ``run_id``, ``analysis_type`` (must
+      equal ``scenario.analysis_type``).
+    - Selection and scenario snapshot → ``scenario`` (which holds the
+      `SelectionModel`, `AnalysisProfile`, and run overrides), plus
+      ``effective_inputs`` — the resolved inputs and their `OverrideLevel`
+      provenance, scoped run/net/pair (`EffectiveInput`).
+    - Electrical and thermal metrics → ``metrics`` (name → finite number) with
+      ``units`` (name → unit label) for any metric or margin.
+    - Representative route and network-equivalent values →
+      ``representative_ohms`` / ``network_equivalent_ohms`` (Ω, ``>= 0``).
+    - Per-edge/branch breakdown → ``breakdown`` (tuple of deep-frozen
+      mappings).
+    - Maps and references to map arrays → ``maps`` (deep-frozen mapping of
+      references; array payloads are rejected — they live elsewhere).
+    - Verdict reason codes in causal order → ``verdict``.
+    - Voltage margin, delivered percentage, other analysis-specific margins →
+      ``voltage_margin_pct``, ``delivered_pct`` (S8.11) and ``margins``
+      (name → finite number). An undefined margin (S8.11 ``budget <= 0``) is
+      omitted, never stored as NaN.
+    - Warnings, assumptions, limitations, confidence label → ``warnings``,
+      ``assumptions``, ``limitations``, ``confidence`` (defaults
+      conservatively to ``LOW``).
+    - Solver backend, graph size, convergence, runtime, estimate accuracy →
+      ``solver`` (`SolverReport`).
+    - Input/tool/schema hashes and versions → ``input_hash``, ``tool_version``
+      / ``tool_hash``, ``schema_version`` / ``schema_hash`` (filled by the
+      analysis/storage layers; this contract computes none of them).
+
+    Every container is copied and deep-frozen on construction; numeric fields
+    must be finite real numbers.
     """
 
     run_id: str
@@ -173,12 +274,15 @@ class AnalysisResult:
     scenario: AnalysisScenario
     verdict: Verdict
     metrics: Mapping[str, float] = field(default_factory=dict)
+    units: Mapping[str, str] = field(default_factory=dict)
     voltage_margin_pct: Optional[float] = None
     delivered_pct: Optional[float] = None
+    margins: Mapping[str, float] = field(default_factory=dict)
     representative_ohms: Optional[float] = None
     network_equivalent_ohms: Optional[float] = None
     breakdown: Tuple[Mapping[str, Any], ...] = ()
     maps: Mapping[str, Any] = field(default_factory=dict)
+    effective_inputs: Tuple[EffectiveInput, ...] = ()
     warnings: Tuple[str, ...] = ()
     assumptions: Tuple[str, ...] = ()
     limitations: Tuple[str, ...] = ()
@@ -186,7 +290,9 @@ class AnalysisResult:
     solver: Optional[SolverReport] = None
     input_hash: Optional[str] = None
     tool_version: Optional[str] = None
+    tool_hash: Optional[str] = None
     schema_version: Optional[str] = None
+    schema_hash: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id.strip():
@@ -197,6 +303,11 @@ class AnalysisResult:
             raise ResultError(
                 f"scenario must be an AnalysisScenario, not "
                 f"{type(self.scenario).__name__}"
+            )
+        if self.analysis_type != self.scenario.analysis_type:
+            raise ResultError(
+                f"analysis_type {self.analysis_type!r} does not match the "
+                f"scenario's analysis_type {self.scenario.analysis_type!r}"
             )
         if not isinstance(self.verdict, Verdict):
             raise ResultError(
@@ -212,3 +323,57 @@ class AnalysisResult:
                 f"solver must be a SolverReport or None, not "
                 f"{type(self.solver).__name__}"
             )
+
+        _check_number_map(self, "metrics")
+        _check_number_map(self, "margins")
+        units = freeze_map(self.units, ResultError, "units")
+        for key, unit in units.items():
+            if key not in self.metrics and key not in self.margins:
+                raise ResultError(
+                    f"units[{key!r}] names no metric or margin in this result"
+                )
+            if not isinstance(unit, str) or not unit.strip():
+                raise ResultError(f"units[{key!r}] must be a non-empty string")
+        object.__setattr__(self, "units", units)
+
+        check_real(self.voltage_margin_pct, ResultError, "voltage_margin_pct")
+        check_real(self.delivered_pct, ResultError, "delivered_pct")
+        check_real(self.representative_ohms, ResultError, "representative_ohms",
+                   minimum=0.0)
+        check_real(self.network_equivalent_ohms, ResultError,
+                   "network_equivalent_ohms", minimum=0.0)
+
+        breakdown = freeze_tuple(self.breakdown, ResultError, "breakdown")
+        if not all(isinstance(row, Mapping) for row in breakdown):
+            raise ResultError("breakdown rows must be mappings")
+        object.__setattr__(self, "breakdown", breakdown)
+        object.__setattr__(self, "maps", freeze_map(self.maps, ResultError, "maps"))
+
+        inputs = freeze_tuple(self.effective_inputs, ResultError,
+                              "effective_inputs")
+        if not all(isinstance(i, EffectiveInput) for i in inputs):
+            raise ResultError("effective_inputs must contain EffectiveInput values")
+        keys = [i.key for i in inputs]
+        if len(set(keys)) != len(keys):
+            raise ResultError(
+                "effective_inputs must not repeat a (net, pair, name) scope"
+            )
+        object.__setattr__(self, "effective_inputs", inputs)
+
+        for label in ("warnings", "assumptions", "limitations"):
+            _check_str_tuple(self, label)
+        for label in ("input_hash", "tool_version", "tool_hash",
+                      "schema_version", "schema_hash"):
+            value = getattr(self, label)
+            if value is not None and not isinstance(value, str):
+                raise ResultError(f"{label} must be a string or None")
+
+    def effective(self, name: str, net: str = "",
+                  pair: Optional[PairRef] = None) -> Optional[EffectiveValue]:
+        """The `EffectiveValue` recorded for *name* at exactly this scope, or
+        ``None``. (No scope fallback: the analysis layer records what it
+        resolved at each scope.)"""
+        for item in self.effective_inputs:
+            if item.key == (net, pair, name):
+                return item.effective
+        return None
