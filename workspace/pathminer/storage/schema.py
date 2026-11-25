@@ -1,4 +1,4 @@
-# v0.1
+# v0.2
 """pathminer.storage.schema — versioned JSON Schema loading, validation, and
 schema-derived defaults (DATA-002; ARCH-009 schema-layer slice).
 
@@ -29,6 +29,19 @@ generic schema-walking utility is not the "duplicated formula/state source"
 the acceptance gate forbids — that gate is about physics and defaults, both of
 which live only here and in the schema files themselves.
 
+Repair round (coordinator review of commit 8e755b2): the validator now
+rejects non-finite numbers, applies bounds under a nullable (``["number",
+"null"]``-style) ``"type"``, keeps evaluating a schema's other constraints
+after an ``"enum"`` check, and tells a JSON ``bool`` apart from ``1``/``0`` in
+an ``"enum"``. ``validate_document`` also enforces, for every registered kind,
+the one schema/meta version this build currently reads (not just structural
+shape), and -- for ``"result"`` documents only -- validates the embedded
+``scenario.selection`` / ``scenario.profile`` sub-documents and the result's
+own semantic invariants by constructing the real `pathminer.models.result` /
+`pathminer.models.scenario` contracts from the document and reusing *their*
+``__post_init__`` checks, rather than restating those invariants a second time
+in JSON Schema.
+
 Layer contract (ARCH-002): imports the standard library and sibling
 ``pathminer.models`` contracts only. No Qt, wx, KiCad.
 """
@@ -37,9 +50,10 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from pathminer.models.scenario import AnalysisProfile, FabricationSettings, ReportSections
 from pathminer.models.selection import (
@@ -54,6 +68,11 @@ __all__ = [
     "ValidationError",
     "SCHEMA_DIR",
     "SCHEMA_FILES",
+    "CURRENT_SCHEMA_VERSIONS",
+    "SUPPORTED_SCHEMA_VERSIONS",
+    "CURRENT_NET_SELECTION_VERSION",
+    "SUPPORTED_NET_SELECTION_VERSIONS",
+    "normalize_version",
     "load_schema",
     "validate",
     "validate_document",
@@ -63,28 +82,10 @@ __all__ = [
     "default_analysis_profile",
     "analysis_profile_from_options",
     "options_from_analysis_profile",
+    "analysis_profile_from_document",
     "selection_model_from_document",
     "document_from_selection_model",
 ]
-
-# ---------------------------------------------------------------------------
-# Schema loading
-# ---------------------------------------------------------------------------
-
-# pathminer/storage/schema.py -> pathminer/storage -> pathminer -> <repo>/schema
-SCHEMA_DIR = Path(__file__).resolve().parents[2] / "schema"
-
-SCHEMA_FILES: Mapping[str, str] = {
-    "project": "project.schema.json",
-    "analysis_profile": "analysis_profile.schema.json",
-    "net_selection": "pcb_net_selection.schema.json",
-    "result": "result.schema.json",
-    "run_manifest": "run_manifest.schema.json",
-    "captured_path": "captured_path.schema.json",
-    "component_model": "component_model.schema.json",
-    "signal_channels": "signal_channels.schema.json",
-}
-"""Logical schema-kind name -> filename under `SCHEMA_DIR`."""
 
 
 class SchemaError(ValueError):
@@ -99,6 +100,89 @@ class ValidationError(ValueError):
         super().__init__(
             "document failed schema validation:\n  " + "\n  ".join(self.errors)
         )
+
+
+# ---------------------------------------------------------------------------
+# Schema loading
+# ---------------------------------------------------------------------------
+
+
+def _resolve_schema_dir() -> Path:
+    """Find the one canonical ``schema/`` directory, in a source checkout or
+    an installed distribution (coordinator review finding 1: a wheel built
+    from this package shipped zero ``*.schema.json`` files, and the old
+    ``SCHEMA_DIR`` assumed the source-tree layout unconditionally).
+
+    Preference order:
+
+    1. The sibling ``schema/`` directory next to the source tree (``.. /..``
+       from this file) -- a dev checkout or an editable install, so local
+       schema edits are picked up without reinstalling.
+    2. The installed ``schema`` namespace package (``pyproject.toml`` ships
+       it as package data) -- a real install outside the source tree.
+
+    Either way ``schema/`` stays the single, hand-maintained source; nothing
+    here duplicates its contents.
+    """
+    # pathminer/storage/schema.py -> pathminer/storage -> pathminer -> <repo>/schema
+    source_tree = Path(__file__).resolve().parents[2] / "schema"
+    if source_tree.is_dir():
+        return source_tree
+    try:
+        import importlib.resources as importlib_resources
+    except ImportError:  # pragma: no cover - importlib.resources is stdlib on 3.10+
+        importlib_resources = None
+    if importlib_resources is not None:
+        try:
+            resource = importlib_resources.files("schema")
+        except (ModuleNotFoundError, TypeError):
+            resource = None
+        if resource is not None:
+            candidate = Path(str(resource))
+            if candidate.is_dir():
+                return candidate
+    raise SchemaError(
+        "could not locate the 'schema/' directory: it is not beside the "
+        "source tree and no installed 'schema' package is importable "
+        "(check pyproject.toml's [tool.setuptools.packages.find] / "
+        "[tool.setuptools.package-data] if this is an installed distribution)"
+    )
+
+
+SCHEMA_DIR = _resolve_schema_dir()
+
+SCHEMA_FILES: Mapping[str, str] = {
+    "project": "project.schema.json",
+    "analysis_profile": "analysis_profile.schema.json",
+    "net_selection": "pcb_net_selection.schema.json",
+    "result": "result.schema.json",
+    "run_manifest": "run_manifest.schema.json",
+    "captured_path": "captured_path.schema.json",
+    "component_model": "component_model.schema.json",
+    "signal_channels": "signal_channels.schema.json",
+}
+"""Logical schema-kind name -> filename under `SCHEMA_DIR`."""
+
+# Coordinator review finding 2: "unsupported and malformed versions are
+# accepted" -- the public `validate_document` boundary now enforces, for every
+# registered kind, the one set of versions this build currently reads, not
+# just `pathminer.storage.migration`'s net-selection-only check. This is the
+# single source for "currently supported"; `migration.py` imports the
+# net-selection entries from here rather than keeping its own copy.
+CURRENT_SCHEMA_VERSIONS: Mapping[str, str] = {
+    "project": "1.0",
+    "analysis_profile": "1.0",
+    "result": "1.0",
+    "run_manifest": "1.0",
+    "captured_path": "1.0",
+    "component_model": "1.0",
+    "signal_channels": "1.0",
+}
+SUPPORTED_SCHEMA_VERSIONS: Mapping[str, Tuple[str, ...]] = {
+    kind: (version,) for kind, version in CURRENT_SCHEMA_VERSIONS.items()
+}
+CURRENT_NET_SELECTION_VERSION = "1.0"
+SUPPORTED_NET_SELECTION_VERSIONS: Tuple[str, ...] = ("0.1", "1.0")
 
 
 _CACHE: Dict[str, Mapping[str, Any]] = {}
@@ -133,11 +217,18 @@ def load_schema(kind: str) -> Mapping[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _type_ok(value: Any, spec: Mapping[str, Any]) -> bool:
+def _types_of(spec: Mapping[str, Any]) -> List[str]:
+    """The effective ``"type"`` list of *spec* (``[]`` when untyped)."""
     type_spec = spec.get("type")
     if type_spec is None:
+        return []
+    return list(type_spec) if isinstance(type_spec, list) else [type_spec]
+
+
+def _type_ok(value: Any, spec: Mapping[str, Any]) -> bool:
+    types = _types_of(spec)
+    if not types:
         return True
-    types = type_spec if isinstance(type_spec, list) else [type_spec]
     for t in types:
         if t == "null" and value is None:
             return True
@@ -156,6 +247,20 @@ def _type_ok(value: Any, spec: Mapping[str, Any]) -> bool:
     return False
 
 
+def _json_equal(a: Any, b: Any) -> bool:
+    """JSON-equality for ``"enum"`` membership: unlike Python's ``==``, a
+    ``bool`` never equals an ``int``/``float`` of the same numeric value
+    (coordinator review finding 4: ``True in [1]`` is ``True`` in Python,
+    which let a JSON Schema ``"enum": [1]`` wrongly accept ``true``)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    return a == b
+
+
+def _enum_ok(value: Any, enum_values: Any) -> bool:
+    return any(_json_equal(value, candidate) for candidate in enum_values)
+
+
 def validate(doc: Any, schema: Mapping[str, Any], path: str = "$") -> List[str]:
     """Validate *doc* against *schema* (draft-07 subset); return error strings.
 
@@ -163,10 +268,8 @@ def validate(doc: Any, schema: Mapping[str, Any], path: str = "$") -> List[str]:
     subset covered.
     """
     errors: List[str] = []
-    if "enum" in schema:
-        if doc not in schema["enum"]:
-            errors.append(f"{path}: {doc!r} is not one of {schema['enum']}")
-        return errors
+    if "enum" in schema and not _enum_ok(doc, schema["enum"]):
+        errors.append(f"{path}: {doc!r} is not one of {schema['enum']}")
     if not _type_ok(doc, schema):
         errors.append(
             f"{path}: expected {schema.get('type')}, got {type(doc).__name__}"
@@ -175,21 +278,25 @@ def validate(doc: Any, schema: Mapping[str, Any], path: str = "$") -> List[str]:
     if doc is None:
         return errors
 
-    type_spec = schema.get("type")
-    if type_spec in ("number", "integer"):
-        if "minimum" in schema and doc < schema["minimum"]:
-            errors.append(f"{path}: {doc} is below the minimum {schema['minimum']}")
-        if "exclusiveMinimum" in schema and doc <= schema["exclusiveMinimum"]:
-            errors.append(
-                f"{path}: {doc} must be greater than {schema['exclusiveMinimum']}"
-            )
-        if "maximum" in schema and doc > schema["maximum"]:
-            errors.append(f"{path}: {doc} is above the maximum {schema['maximum']}")
-    if type_spec == "string" and "pattern" in schema and isinstance(doc, str):
+    types = _types_of(schema)
+    is_numeric = isinstance(doc, (int, float)) and not isinstance(doc, bool)
+    if is_numeric and ("number" in types or "integer" in types):
+        if isinstance(doc, float) and not math.isfinite(doc):
+            errors.append(f"{path}: {doc!r} must be a finite number")
+        else:
+            if "minimum" in schema and doc < schema["minimum"]:
+                errors.append(f"{path}: {doc} is below the minimum {schema['minimum']}")
+            if "exclusiveMinimum" in schema and doc <= schema["exclusiveMinimum"]:
+                errors.append(
+                    f"{path}: {doc} must be greater than {schema['exclusiveMinimum']}"
+                )
+            if "maximum" in schema and doc > schema["maximum"]:
+                errors.append(f"{path}: {doc} is above the maximum {schema['maximum']}")
+    if "string" in types and "pattern" in schema and isinstance(doc, str):
         if not re.match(schema["pattern"], doc):
             errors.append(f"{path}: {doc!r} does not match {schema['pattern']}")
 
-    is_object = type_spec == "object" or (isinstance(type_spec, list) and "object" in type_spec)
+    is_object = "object" in types
     if is_object and isinstance(doc, dict):
         for req in schema.get("required", []):
             if req not in doc:
@@ -209,7 +316,7 @@ def validate(doc: Any, schema: Mapping[str, Any], path: str = "$") -> List[str]:
             elif isinstance(addl, dict):
                 errors.extend(validate(v, addl, f"{path}.{k}"))
 
-    is_array = type_spec == "array" or (isinstance(type_spec, list) and "array" in type_spec)
+    is_array = "array" in types
     if is_array and isinstance(doc, list):
         item_schema = schema.get("items", {})
         for i, item in enumerate(doc):
@@ -217,13 +324,215 @@ def validate(doc: Any, schema: Mapping[str, Any], path: str = "$") -> List[str]:
     return errors
 
 
+_VERSION_TOKEN_RE = re.compile(r"^v?(\d+\.\d+(?:\.\d+)?)$")
+
+
+def normalize_version(raw: Any) -> Optional[str]:
+    """Parse a ``v?X.Y(.Z)?`` version token, stripping at most one leading
+    ``"v"``. Returns ``None`` for anything that is not a well-formed token
+    (not a string, or malformed syntax such as ``"vv0.1"`` -- coordinator
+    review finding 2: the old ``str.lstrip("v")`` stripped *every* leading
+    ``"v"``, so a malformed ``"vv0.1"`` silently normalized to ``"0.1"``
+    instead of being rejected). Shared by this module's own version-boundary
+    check and `pathminer.storage.migration`, so both enforce the identical
+    syntax."""
+    if not isinstance(raw, str):
+        return None
+    match = _VERSION_TOKEN_RE.match(raw)
+    return match.group(1) if match else None
+
+
+def _check_supported_version(doc: Any, kind: str, path: str = "$") -> List[str]:
+    """Enforce, at the public validation boundary, the one set of schema/meta
+    versions this build currently reads for *kind* (coordinator review
+    finding 2: unsupported and malformed versions previously passed
+    `validate_document` silently; only `migration.migrate_net_selection`
+    checked net-selection versions, and nothing checked the new kinds)."""
+    if kind == "net_selection":
+        if not isinstance(doc, Mapping):
+            return []
+        meta = doc.get("_meta")
+        if not isinstance(meta, Mapping) or "version" not in meta:
+            return []  # missing/malformed shape is already a structural error
+        raw = meta["version"]
+        version = normalize_version(raw)
+        if version is None:
+            return [f"{path}._meta.version: {raw!r} is not a well-formed version token"]
+        if version not in SUPPORTED_NET_SELECTION_VERSIONS:
+            return [
+                f"{path}._meta.version: unsupported net-selection schema version "
+                f"{raw!r}; this build supports: "
+                f"{', '.join(SUPPORTED_NET_SELECTION_VERSIONS)}"
+            ]
+        return []
+
+    supported = SUPPORTED_SCHEMA_VERSIONS.get(kind)
+    if supported is None or not isinstance(doc, Mapping) or "schema_version" not in doc:
+        return []
+    raw = doc["schema_version"]
+    version = normalize_version(raw)
+    if version is None:
+        return [f"{path}.schema_version: {raw!r} is not a well-formed version token"]
+    if version not in supported:
+        return [
+            f"{path}.schema_version: unsupported {kind} schema version {raw!r}; "
+            f"this build supports: {', '.join(supported)}"
+        ]
+    return []
+
+
+# File-envelope keys that are required on a *standalone* document of this
+# kind but meaningless -- and not to be required -- on the same shape embedded
+# inside another document (coordinator review finding 3: "do not accidentally
+# require standalone file-envelope fields on embedded domain objects").
+_EMBEDDED_DROPS_REQUIRED: Mapping[str, Tuple[str, ...]] = {
+    "net_selection": ("_meta",),
+    "analysis_profile": ("schema_version",),
+}
+
+
+def _embedded_schema(kind: str) -> Mapping[str, Any]:
+    """The schema for *kind* as it applies to an *embedded* occurrence: the
+    same canonical schema (no second, hand-maintained copy), minus the
+    required keys that only make sense on a standalone file."""
+    schema = load_schema(kind)
+    dropped = set(_EMBEDDED_DROPS_REQUIRED.get(kind, ()))
+    if not dropped:
+        return schema
+    embedded = dict(schema)
+    embedded["required"] = [r for r in schema.get("required", []) if r not in dropped]
+    return embedded
+
+
 def validate_document(doc: Any, kind: str) -> None:
     """Validate *doc* against the named schema *kind*; raise `ValidationError`
     (DATA-002 Done-when: "every persisted input ... validates before use or
-    save")."""
+    save").
+
+    For ``kind == "result"``, this additionally validates the embedded
+    ``scenario.selection`` / ``scenario.profile`` sub-documents against their
+    own canonical schemas (finding 3) and, once the document is structurally
+    clean, the result's semantic invariants (finding 3; see
+    `_result_semantic_errors`). Every kind's declared version is checked
+    against what this build currently supports (finding 2).
+    """
     errors = validate(doc, load_schema(kind))
+    errors.extend(_check_supported_version(doc, kind))
+
+    if kind == "result" and isinstance(doc, Mapping):
+        scenario = doc.get("scenario")
+        if isinstance(scenario, Mapping):
+            selection_doc = scenario.get("selection")
+            if isinstance(selection_doc, Mapping):
+                errors.extend(
+                    validate(selection_doc, _embedded_schema("net_selection"),
+                             "$.scenario.selection")
+                )
+            profile_doc = scenario.get("profile")
+            if isinstance(profile_doc, Mapping):
+                errors.extend(
+                    validate(profile_doc, _embedded_schema("analysis_profile"),
+                             "$.scenario.profile")
+                )
+        if not errors:
+            errors.extend(_result_semantic_errors(doc))
+
     if errors:
         raise ValidationError(errors)
+
+
+def _result_semantic_errors(doc: Mapping[str, Any]) -> List[str]:
+    """Semantic invariants a "result" document's JSON Schema shape cannot
+    express (verdict exclusivity, cross-field consistency, effective-input
+    provenance) -- enforced by constructing the real
+    `pathminer.models.result.AnalysisResult` (and the scenario/profile/
+    selection/verdict/solver/effective-input contracts it holds) from the
+    document and reusing *their* ``__post_init__`` invariants, rather than
+    restating them a second time in JSON Schema (coordinator review finding 3:
+    "reuse existing domain invariants where practical rather than introducing
+    a conflicting second set of rules"). Only called once the document has
+    already passed structural validation, so a bad shape never reaches here.
+    """
+    from pathminer.models.result import (
+        AnalysisResult,
+        Confidence,
+        EffectiveInput,
+        ReasonCode,
+        ResultError,
+        SolverReport,
+        Verdict,
+    )
+    from pathminer.models.scenario import (
+        AnalysisScenario,
+        EffectiveValue,
+        OverrideLevel,
+        ScenarioError,
+    )
+    from pathminer.models.selection import SelectionError
+
+    try:
+        scenario_doc = doc.get("scenario") or {}
+        selection = selection_model_from_document(scenario_doc.get("selection") or {})
+        profile = analysis_profile_from_document(scenario_doc.get("profile") or {})
+        scenario = AnalysisScenario(
+            analysis_type=scenario_doc.get("analysis_type", doc.get("analysis_type")),
+            selection=selection,
+            profile=profile,
+            overrides=scenario_doc.get("overrides") or {},
+        )
+
+        verdict_doc = doc.get("verdict") or {}
+        reasons = tuple(ReasonCode(r) for r in verdict_doc.get("reasons", []))
+        verdict = Verdict(reasons=reasons)
+
+        solver_doc = doc.get("solver")
+        solver = SolverReport(**solver_doc) if solver_doc else None
+
+        effective_inputs = []
+        for entry in doc.get("effective_inputs") or ():
+            effective_doc = entry["effective"]
+            source = OverrideLevel[effective_doc["source"]]
+            value = EffectiveValue(value=effective_doc["value"], source=source)
+            pair_text = entry.get("pair")
+            pair = PairRef.parse(pair_text) if pair_text else None
+            effective_inputs.append(
+                EffectiveInput(
+                    name=entry["name"],
+                    effective=value,
+                    net=entry.get("net", ""),
+                    pair=pair,
+                )
+            )
+
+        AnalysisResult(
+            run_id=doc.get("run_id"),
+            analysis_type=doc.get("analysis_type"),
+            scenario=scenario,
+            verdict=verdict,
+            metrics=doc.get("metrics") or {},
+            units=doc.get("units") or {},
+            voltage_margin_pct=doc.get("voltage_margin_pct"),
+            delivered_pct=doc.get("delivered_pct"),
+            margins=doc.get("margins") or {},
+            representative_ohms=doc.get("representative_ohms"),
+            network_equivalent_ohms=doc.get("network_equivalent_ohms"),
+            breakdown=tuple(doc.get("breakdown") or ()),
+            maps=doc.get("maps") or {},
+            effective_inputs=tuple(effective_inputs),
+            warnings=tuple(doc.get("warnings") or ()),
+            assumptions=tuple(doc.get("assumptions") or ()),
+            limitations=tuple(doc.get("limitations") or ()),
+            confidence=Confidence(doc.get("confidence", "low")),
+            solver=solver,
+            input_hash=doc.get("input_hash"),
+            tool_version=doc.get("tool_version"),
+            tool_hash=doc.get("tool_hash"),
+            schema_version=doc.get("schema_version"),
+            schema_hash=doc.get("schema_hash"),
+        )
+    except (ResultError, ScenarioError, SelectionError, ValueError, KeyError, TypeError) as exc:
+        return [f"$: {exc}"]
+    return []
 
 
 # ---------------------------------------------------------------------------
@@ -295,11 +604,15 @@ def net_selection_options_defaults() -> Dict[str, Any]:
     }
 
 
-def default_analysis_profile() -> AnalysisProfile:
-    """An `AnalysisProfile` built entirely from `analysis_profile_defaults`."""
-    d = analysis_profile_defaults()
-    fab = d.get("fabrication", {})
-    rep = d.get("report", {})
+def _analysis_profile_from_nested_dict(d: Mapping[str, Any]) -> AnalysisProfile:
+    """Shared builder for the ``analysis_profile`` schema's nested shape
+    (``fabrication``/``report`` sub-objects) -- used both for the schema's own
+    defaults (`default_analysis_profile`) and for an arbitrary document of
+    that shape, such as a "result" document's embedded ``scenario.profile``
+    (`analysis_profile_from_document`), so there is exactly one place that
+    maps this nesting onto `AnalysisProfile`."""
+    fab = d.get("fabrication") or {}
+    rep = d.get("report") or {}
     return AnalysisProfile(
         fabrication=FabricationSettings(
             plating_um=fab.get("plating_um"),
@@ -323,6 +636,21 @@ def default_analysis_profile() -> AnalysisProfile:
             notes=rep.get("notes"),
         ),
     )
+
+
+def default_analysis_profile() -> AnalysisProfile:
+    """An `AnalysisProfile` built entirely from `analysis_profile_defaults`."""
+    return _analysis_profile_from_nested_dict(analysis_profile_defaults())
+
+
+def analysis_profile_from_document(doc: Mapping[str, Any]) -> AnalysisProfile:
+    """An `AnalysisProfile` from an ``analysis_profile``-schema-shaped
+    mapping (the nested ``fabrication``/``report`` shape, as opposed to
+    `analysis_profile_from_options`'s flat v0.13 ``options`` shape). *doc* is
+    read as given, with no envelope fields (``schema_version``) required --
+    this is also how a "result" document's embedded ``scenario.profile`` is
+    bound to the contract (coordinator review finding 3)."""
+    return _analysis_profile_from_nested_dict(doc)
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +778,14 @@ def document_from_selection_model(
     ``pathminer/models/selection.py``'s docstring), so the caller supplies it
     -- typically the ``_meta`` read back from the original document, to
     preserve provenance across a load/modify/save cycle.
+
+    Normalization: ``select``/``ignore``/``nets``/``_available_nets`` are
+    written only when non-empty -- a field *absent* from the source document
+    round-trips as absent, never as an explicit ``[]``/``{}``. The caller
+    composes the file-level ``options`` key the same way, from
+    `options_from_analysis_profile` (also empty-omitting), since that belongs
+    to `AnalysisProfile`, not `SelectionModel` (see
+    ``tests/test_schema.py``'s combined-document round-trip tests).
     """
     doc: Dict[str, Any] = {"_meta": dict(meta)}
     if selection.select:

@@ -1,4 +1,4 @@
-# v0.1
+# v0.2
 """tests/test_migration.py — Session 10 (DATA-003, QA-002 slice).
 
 DATA-003 Done-when: "v0.13 net-selection files load without loss." QA-002
@@ -110,3 +110,44 @@ def test_finalize_migration_does_not_require_confirmation_when_unchanged():
     result = migration.migrate_net_selection(doc)
     written = migration.finalize_migration(result)  # no confirmed=True needed
     assert written == doc
+
+
+# ---------------------------------------------------------------------------
+# Coordinator review finding 2: malformed version syntax rejected before
+# normalization, and one shared supported-version registry with schema.py
+# ---------------------------------------------------------------------------
+
+
+def test_migrate_rejects_doubled_leading_v_before_normalization():
+    # The old `str.lstrip("v")` stripped *every* leading "v", so "vv0.1"
+    # silently normalized to the valid "0.1" instead of being rejected.
+    with pytest.raises(migration.MigrationError) as exc:
+        migration.migrate_net_selection({"_meta": {"version": "vv0.1"}})
+    assert "well-formed" in str(exc.value)
+
+
+def test_migrate_single_leading_v_still_normalizes_correctly():
+    result = migration.migrate_net_selection({"_meta": {"version": "v0.1"}})
+    assert result.from_version == "0.1"
+
+
+def test_migrate_rejects_other_malformed_version_syntax():
+    for bad in ("0.1.2.3", "one.two", "0.", "v", ""):
+        with pytest.raises(migration.MigrationError):
+            migration.migrate_net_selection({"_meta": {"version": bad}})
+
+
+def test_net_selection_version_constants_come_from_schema_module():
+    from pathminer.storage import schema as schema_mod
+
+    assert migration.CURRENT_NET_SELECTION_VERSION is schema_mod.CURRENT_NET_SELECTION_VERSION
+    assert migration.SUPPORTED_NET_SELECTION_VERSIONS is schema_mod.SUPPORTED_NET_SELECTION_VERSIONS
+
+
+def test_public_validation_boundary_also_rejects_unsupported_net_selection_version():
+    # DATA-003's migration path isn't the only guard any more (finding 2):
+    # schema.validate_document checks the same registry independently.
+    from pathminer.storage import schema as schema_mod
+
+    with pytest.raises(schema_mod.ValidationError):
+        schema_mod.validate_document({"_meta": {"version": "9.9"}}, "net_selection")

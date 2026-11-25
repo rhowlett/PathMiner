@@ -1,4 +1,4 @@
-# v0.1
+# v0.2
 """pathminer.storage.migration — versioned schema migration (DATA-003).
 
 Project specification S9.3: "Unsupported future schema versions fail with a
@@ -25,6 +25,10 @@ from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Tuple
 
 from pathminer.storage import schema as _schema
+from pathminer.storage.schema import (
+    CURRENT_NET_SELECTION_VERSION,
+    SUPPORTED_NET_SELECTION_VERSIONS,
+)
 
 __all__ = [
     "MigrationError",
@@ -77,9 +81,12 @@ class MigrationResult:
 # changed shape since v0.13; CURRENT marks the version this build writes, and
 # "0.1" (the only version real v0.13 files carry) is the one prior version
 # this build still reads. A future schema change adds its own entry here and
-# a corresponding field-level migration step below.
-CURRENT_NET_SELECTION_VERSION = "1.0"
-SUPPORTED_NET_SELECTION_VERSIONS = ("0.1", "1.0")
+# a corresponding field-level migration step below. These constants live in
+# `pathminer.storage.schema` (re-exported here) so the public
+# `validate_document` boundary and this module check the exact same
+# "currently supported" set -- not two hand-maintained copies that could drift
+# apart (coordinator review finding 2).
+__all__ = list(__all__) + ["CURRENT_NET_SELECTION_VERSION", "SUPPORTED_NET_SELECTION_VERSIONS"]
 
 
 def _version_of(doc: Mapping[str, Any]) -> str:
@@ -91,7 +98,16 @@ def _version_of(doc: Mapping[str, Any]) -> str:
         raise MigrationError(
             f"'_meta.version' must be a string, not {type(version).__name__}"
         )
-    return version.lstrip("v")
+    normalized = _schema.normalize_version(version)
+    if normalized is None:
+        # Coordinator review finding 2: the previous `str.lstrip("v")` here
+        # stripped *every* leading "v", so a malformed "vv0.1" silently
+        # normalized to the valid "0.1" instead of being rejected. A single
+        # optional leading "v" is now required before the X.Y(.Z) token.
+        raise MigrationError(
+            f"'_meta.version' {version!r} is not a well-formed version token"
+        )
+    return normalized
 
 
 def migrate_net_selection(doc: Mapping[str, Any]) -> MigrationResult:

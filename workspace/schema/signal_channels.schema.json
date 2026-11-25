@@ -7,6 +7,10 @@
   "additionalProperties": false,
   "required": ["schema_version", "channels"],
   "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "An optional JSON Schema reference for editor tooling (S9.10 example)."
+    },
     "schema_version": {
       "type": "string",
       "pattern": "^v?\\d+\\.\\d+(\\.\\d+)?$",
