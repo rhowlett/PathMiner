@@ -1,0 +1,102 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.invalid/result.schema.json",
+  "title": "PathMiner canonical analysis result",
+  "description": "Project specification S7.5, ADR-007 ('canonical JSON AnalysisResult; all reports are renderings'). Top-level identity/conclusion/metric fields mirror pathminer.models.result.AnalysisResult. 'scenario' is intentionally loose here: its nested selection/profile documents are each independently schema-validated against net_selection / analysis_profile by the storage layer rather than duplicated inline.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "analysis_type", "scenario", "verdict"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^v?\\d+\\.\\d+(\\.\\d+)?$",
+      "default": "1.0"
+    },
+    "run_id": { "type": "string" },
+    "analysis_type": { "type": "string" },
+    "scenario": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["analysis_type", "selection", "profile"],
+      "properties": {
+        "analysis_type": { "type": "string" },
+        "selection": { "type": "object" },
+        "profile": { "type": "object" },
+        "overrides": { "type": "object" }
+      }
+    },
+    "verdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reasons"],
+      "properties": {
+        "reasons": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "PASS",
+              "FAIL_SOURCE_LIMIT",
+              "FAIL_VOLTAGE",
+              "FAIL_NO_STEADY_STATE",
+              "ERROR_INCOMPLETE"
+            ]
+          }
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": { "type": "number" },
+      "default": {}
+    },
+    "units": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "default": {}
+    },
+    "voltage_margin_pct": { "type": ["number", "null"], "default": null },
+    "delivered_pct": { "type": ["number", "null"], "default": null },
+    "margins": {
+      "type": "object",
+      "additionalProperties": { "type": "number" },
+      "default": {}
+    },
+    "representative_ohms": { "type": ["number", "null"], "default": null },
+    "network_equivalent_ohms": { "type": ["number", "null"], "default": null },
+    "breakdown": {
+      "type": "array",
+      "items": { "type": "object" },
+      "default": []
+    },
+    "maps": { "type": "object", "default": {} },
+    "effective_inputs": {
+      "type": "array",
+      "items": { "type": "object" },
+      "default": []
+    },
+    "warnings": { "type": "array", "items": { "type": "string" }, "default": [] },
+    "assumptions": { "type": "array", "items": { "type": "string" }, "default": [] },
+    "limitations": { "type": "array", "items": { "type": "string" }, "default": [] },
+    "confidence": {
+      "enum": ["high", "medium", "low"],
+      "default": "low"
+    },
+    "solver": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "default": null,
+      "properties": {
+        "backend": { "type": ["string", "null"] },
+        "node_count": { "type": ["integer", "null"] },
+        "edge_count": { "type": ["integer", "null"] },
+        "converged": { "type": ["boolean", "null"] },
+        "runtime_s": { "type": ["number", "null"] },
+        "estimate_accuracy": { "type": ["number", "null"] }
+      }
+    },
+    "input_hash": { "type": ["string", "null"], "default": null },
+    "tool_version": { "type": ["string", "null"], "default": null },
+    "tool_hash": { "type": ["string", "null"], "default": null },
+    "schema_hash": { "type": ["string", "null"], "default": null }
+  }
+}

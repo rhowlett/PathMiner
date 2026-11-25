@@ -1,0 +1,113 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.invalid/analysis_profile.schema.json",
+  "title": "PathMiner analysis profile",
+  "description": "Project specification S7.4/S9.6. Field names and nesting mirror pathminer.models.scenario.AnalysisProfile / FabricationSettings / ReportSections exactly, so this schema binds to that contract without a translation layer. Every 'default' value here is the OverrideLevel.SCHEMA_DEFAULT level of the S7.4 override cascade and reproduces the v0.13 DEFAULT_OPTIONS constant value-for-value (ARCH-009; see tests/test_schema.py for the parity check against tools/pcb_trace_resistance.py).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^v?\\d+\\.\\d+(\\.\\d+)?$",
+      "default": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "description": "Human-stable profile identifier (S9.4), e.g. 'nominal_25c'."
+    },
+    "name": {
+      "type": "string",
+      "default": ""
+    },
+    "fabrication_ref": {
+      "type": ["string", "null"],
+      "default": null
+    },
+    "fabrication": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "plating_um": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000,
+          "default": 18.0,
+          "description": "IPC-6012 Class 2 minimum (D2 amended)."
+        },
+        "hole_convention": {
+          "enum": ["bit", "finished"],
+          "default": "bit"
+        },
+        "length_convention": {
+          "enum": ["centre", "facing", "outer"],
+          "default": "centre"
+        },
+        "outer_plating_adds": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "ambient_c": {
+      "type": "number",
+      "minimum": -273.15,
+      "default": 25.0
+    },
+    "source_voltage_v": {
+      "type": "number",
+      "default": 3.3
+    },
+    "current_a": {
+      "type": "number",
+      "minimum": 0,
+      "default": 1.0
+    },
+    "solver_backend": {
+      "type": ["string", "null"],
+      "default": null,
+      "description": "Preference only; the core solver dispatcher remains the backend authority."
+    },
+    "zone_model": {
+      "enum": ["none", "ladder", "mesh"],
+      "default": "ladder"
+    },
+    "mesh_pitch_mm": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 5,
+      "default": 0.25
+    },
+    "default_pair_rule": {
+      "enum": ["all", "from-source", "first-two"],
+      "default": "all",
+      "description": "Never 'explicit': that rule needs a per-net explicit_pairs list (AnalysisProfile invariant)."
+    },
+    "max_pairs_warn": {
+      "type": "number",
+      "minimum": 1,
+      "default": 28
+    },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": { "type": "number" },
+      "default": {}
+    },
+    "min_confidence": {
+      "enum": ["high", "medium", "low", null],
+      "default": null
+    },
+    "report": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "assumptions": { "type": "boolean", "default": true },
+        "stackup": { "type": "boolean", "default": true },
+        "selection": { "type": "boolean", "default": true },
+        "summary": { "type": "boolean", "default": true },
+        "detail": { "type": "boolean", "default": true },
+        "notes": { "type": "boolean", "default": true }
+      }
+    }
+  }
+}

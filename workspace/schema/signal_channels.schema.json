@@ -1,0 +1,43 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.invalid/signal_channels.schema.json",
+  "title": "PathMiner signal-channel definitions",
+  "description": "Project specification S9.10 (forward-defined for the M8 signal-return-screening capability; no pathminer.models contract exists yet). Schema-only, as with captured_path.schema.json and component_model.schema.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "channels"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^v?\\d+\\.\\d+(\\.\\d+)?$",
+      "default": "1.0"
+    },
+    "channels": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "driver", "receiver", "signal_net"],
+        "properties": {
+          "id": { "type": "string" },
+          "driver": { "type": "string" },
+          "receiver": { "type": "string" },
+          "signal_net": { "type": "string" },
+          "reference_nets": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": []
+          },
+          "edge_rate_s": { "type": "number", "exclusiveMinimum": 0 },
+          "frequencies_hz": {
+            "type": "array",
+            "items": { "type": "number", "exclusiveMinimum": 0 },
+            "default": []
+          },
+          "analysis": { "type": "string" },
+          "notes": { "type": "string" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.invalid/captured_path.schema.json",
+  "title": "PathMiner captured source-to-load path",
+  "description": "Project specification S9.7 (forward-defined for the M5 system-power-path capability; see the Refactor and Development Plan M5 row). No pathminer.models contract binds to this schema yet -- it is schema-only pending that milestone's domain-contract session. Defined now so DATA-002's versioned-schema coverage is complete and project data committed against it is forward-compatible.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "board", "paths"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^v?\\d+\\.\\d+(\\.\\d+)?$",
+      "default": "1.0"
+    },
+    "board": { "type": "string" },
+    "paths": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "source", "sink", "hops"],
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "source": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["at"],
+            "properties": {
+              "at": { "type": "string", "description": "REF.PAD terminal name." },
+              "recorded_net": { "type": "string" },
+              "ocv_v": { "type": "number" },
+              "r_internal_ohms": { "type": "number", "minimum": 0 },
+              "max_current_a": { "type": "number", "minimum": 0 },
+              "provenance": { "type": "string" }
+            }
+          },
+          "sink": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["at"],
+            "properties": {
+              "at": { "type": "string" },
+              "recorded_net": { "type": "string" },
+              "min_voltage_v": { "type": "number" },
+              "load": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "mode": { "type": "string" },
+                  "power_w": { "type": "number", "minimum": 0 },
+                  "current_a": { "type": "number", "minimum": 0 },
+                  "resistance_ohms": { "type": "number", "minimum": 0 }
+                }
+              }
+            }
+          },
+          "hops": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["at"],
+              "properties": {
+                "at": { "type": "string" },
+                "bridge": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "ohms": { "type": "number", "minimum": 0 },
+                    "conditions": { "type": "string" },
+                    "provenance": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
