@@ -1,0 +1,133 @@
+{
+  "session": 10,
+  "ai": "Claude",
+  "model": "Sonnet-5",
+  "speed": "not-applicable",
+  "effort": "high",
+  "status": "READY_FOR_REVIEW",
+  "base_commit": "c6ee0d321c5977ec15318c2b487730e47e285f53",
+  "final_commit": "b8954b700861815cf17f4334e02cd46be946795a",
+  "branch": "ai/session-10-claude-schemas-migration",
+  "patch_checksum": null,
+  "punch_items": [
+    {
+      "id": "ARCH-009",
+      "role": "closure owner",
+      "status": "implemented",
+      "evidence": "pathminer/storage/schema.py's defaults_for()/analysis_profile_defaults() recursively collect every 'default' keyword from schema/analysis_profile.schema.json; net_selection_options_defaults() reshapes the same schema's defaults into the flat v0.13 options shape. tests/test_schema.py::test_net_selection_options_defaults_matches_legacy_default_options asserts this equals tools.pcb_trace_resistance.DEFAULT_OPTIONS value-for-value (loaded read-only by file path, never imported by production code). default_analysis_profile() builds a real AnalysisProfile from these schema defaults and is asserted valid. NOT marked closed: the exact Done-when is 'one schema definition produces GUI defaults, CLI defaults, and validation behavior' -- tools/pcb_trace_resistance.py's DEFAULT_OPTIONS constant and the duplicated field defaults in pathminer/models/scenario.py (FabricationSettings/AnalysisProfile) and pathminer/analysis/builders/mesh.py still carry their own literal values; none of those three files is in this session's owned write scope (schema/, pathminer/storage/schema.py, pathminer/storage/migration.py, tests/test_schema.py, tests/test_migration.py, documents/adr/ADR-004.md). See ADR-004 section 2 and the 'Contradictions and deviations logged' section below."
+    },
+    {
+      "id": "DATA-002",
+      "role": "closure owner",
+      "status": "implemented",
+      "evidence": "Versioned draft-07 schemas now exist for every DATA-002 category: project (schema/project.schema.json), analysis profiles (schema/analysis_profile.schema.json), selections (schema/pcb_net_selection.schema.json, unchanged, now bound via pathminer/storage/schema.py), captured paths (schema/captured_path.schema.json), component models (schema/component_model.schema.json), signal channels (schema/signal_channels.schema.json), run manifests (schema/run_manifest.schema.json), and result documents (schema/result.schema.json). pathminer.storage.schema.validate_document(doc, kind) validates any document against its schema (draft-07 subset: type incl. nullable, enum, pattern, numeric bounds, required/additionalProperties, items), exercised by 20+ positive/boundary/failure cases in tests/test_schema.py. NOT marked closed: the exact Done-when is 'every persisted input and structured result validates before use or save', and no production save/load path exists yet that calls validate_document -- project/result/run_manifest persistence is Session 11 (storage) and Session 13/14 (runner/report) scope, and the legacy net-selection load/save in tools/pcb_trace_resistance.py still uses its own, unchanged validate_netsel rather than this module. The three forward-defined schemas (captured_path, component_model, signal_channels) have no pathminer.models contract yet (later capability sessions); they validate structurally but nothing produces documents in their shape today."
+    },
+    {
+      "id": "DATA-003",
+      "role": "closure owner",
+      "status": "closed",
+      "evidence": "pathminer/storage/migration.py:migrate_net_selection() reads _meta.version, raises UnknownSchemaVersionError for an unsupported/missing version, and migrates a supported prior version ('0.1', the version every real v0.13 file carries) to CURRENT_NET_SELECTION_VERSION ('1.0') in memory, returning a MigrationResult with the exact change list. Re-validated with pathminer.storage.schema.validate after migration. tests/test_migration.py exercises this against both a synthetic document and the real ai_reference/examples/net_selection_PACK.json fixture: tests/test_migration.py::test_migrate_v013_document_preserves_every_other_field asserts every field besides _meta.version is byte-identical before and after migration, and tests/test_schema.py::test_selection_round_trip_real_pack_fixture_preserves_overrides_and_provenance asserts the same real file's pair_overrides, select/ignore, and _meta provenance survive a document -> SelectionModel -> document round trip unchanged. The exact Done-when clause ('v0.13 net-selection files load without loss') is demonstrated against a real file, not only synthetic fixtures."
+    },
+    {
+      "id": "QA-002",
+      "role": "closure owner",
+      "status": "closed",
+      "evidence": "tests/test_schema.py and tests/test_migration.py add schema round-trip and migration tests satisfying the exact Done-when ('load/save does not lose overrides, explicit pairs, provenance, or unknown-version errors'): test_selection_round_trip_synthetic_document_with_explicit_pairs and test_selection_round_trip_real_pack_fixture_preserves_overrides_and_provenance cover per-pair operating overrides, explicit_pairs, and _meta provenance (description/board/generated) across a document<->SelectionModel round trip; test_default_profile_options_round_trip_matches_defaults_dict and test_options_round_trip_preserves_partial_overrides cover the AnalysisProfile<->options side; test_migrate_missing_meta_raises_migration_error / test_migrate_missing_version_key_raises_migration_error / test_migrate_unsupported_future_version_raises_unknown_schema_version_error cover the unknown-version-error clause. 'Load/save' here is the document<->domain-contract binding (schema validation plus pathminer.storage.schema's conversion functions); it does not exercise actual disk I/O, since atomic file writes are explicitly DATA-001/Session 11 scope -- the round trip is complete at every layer this session owns."
+    }
+  ],
+  "files": {
+    "added": [
+      "schema/project.schema.json",
+      "schema/analysis_profile.schema.json",
+      "schema/result.schema.json",
+      "schema/run_manifest.schema.json",
+      "schema/captured_path.schema.json",
+      "schema/component_model.schema.json",
+      "schema/signal_channels.schema.json",
+      "pathminer/storage/schema.py",
+      "pathminer/storage/migration.py",
+      "tests/test_schema.py",
+      "tests/test_migration.py",
+      "documents/adr/ADR-004.md"
+    ],
+    "modified": [],
+    "removed": []
+  },
+  "apis_changed": [
+    "NEW pathminer.storage.schema: SchemaError, ValidationError, SCHEMA_DIR, SCHEMA_FILES, load_schema, validate, validate_document, defaults_for, analysis_profile_defaults, net_selection_options_defaults, default_analysis_profile, analysis_profile_from_options, options_from_analysis_profile, selection_model_from_document, document_from_selection_model",
+    "NEW pathminer.storage.migration: MigrationError, UnknownSchemaVersionError, MigrationChange, MigrationResult, CURRENT_NET_SELECTION_VERSION, SUPPORTED_NET_SELECTION_VERSIONS, migrate_net_selection, finalize_migration",
+    "No existing pre-Session-10 API changed; pathminer/storage/__init__.py deliberately untouched (its docstring's planned-modules list names project.py/atomic.py/migrate.py, not schema.py/migration.py -- a naming note, not a behavior change; see deviations)."
+  ],
+  "schemas_changed": [
+    "NEW schema/project.schema.json -- v1 .pathminer/project.json metadata (S9.5).",
+    "NEW schema/analysis_profile.schema.json -- v1, field names mirror pathminer.models.scenario.AnalysisProfile/FabricationSettings/ReportSections; every 'default' reproduces v0.13 DEFAULT_OPTIONS.",
+    "NEW schema/result.schema.json -- v1 canonical AnalysisResult (S7.5, ADR-007).",
+    "NEW schema/run_manifest.schema.json -- v1 results/<run-id>/manifest.json (S9.11).",
+    "NEW schema/captured_path.schema.json -- v1, forward-defined for the M5 system-power-path capability; schema-only, no pathminer.models contract yet.",
+    "NEW schema/component_model.schema.json -- v1, forward-defined; schema-only.",
+    "NEW schema/signal_channels.schema.json -- v1, forward-defined for M8; schema-only.",
+    "schema/pcb_net_selection.schema.json: UNCHANGED (zero diff). No parallel 'selection' schema was introduced; it now has a Python-contract binding (pathminer.storage.schema.selection_model_from_document / document_from_selection_model) instead."
+  ],
+  "compatibility_consequences": [
+    "No runtime behavior changed: additive new schema files and new pathminer.storage modules only. tools/pcb_trace_resistance.py untouched; legacy --selftest 118/118; full suite 688 passed (648 baseline + 40 new Session 10 tests).",
+    "schema/pcb_net_selection.schema.json's accepted/rejected document set is unchanged (same file, byte-identical); a v0.13 file that validated before this session validates identically now.",
+    "pathminer.storage.schema and pathminer.storage.migration are new and currently unconsumed by any production code path (no GUI/CLI/runner wiring); that wiring is out of this session's owned write scope (see ARCH-009/DATA-002 evidence above).",
+    "Net-selection migration introduces CURRENT_NET_SELECTION_VERSION = '1.0' as the version this build would write, with legacy '0.1' as the one prior version read. No document written by any production code path changes today, since nothing yet calls the migration/write path -- this is new infrastructure, not an observed behavior change."
+  ],
+  "tests": [
+    {
+      "command": "python3 -m pytest tests/test_schema.py tests/test_migration.py  [shared root venv /Users/Richard.Howlett/Documents/GitHub/.venv: Python 3.12.13, pytest 9.1.1]",
+      "exit_code": 0,
+      "result": "40 passed, 0 failed, 0 errors",
+      "runtime_seconds": 0.5
+    },
+    {
+      "command": "python3 -m pytest  [same shared root venv]",
+      "exit_code": 0,
+      "result": "688 passed, 0 failed, 0 errors (full suite; 648 pre-Session-10 + 40 new)",
+      "runtime_seconds": 5.82
+    },
+    {
+      "command": "python3 tools/pcb_trace_resistance.py --selftest  [same shared root venv]",
+      "exit_code": 0,
+      "result": "118/118 checks passed",
+      "runtime_seconds": null
+    }
+  ],
+  "decisions": [
+    "A new, independent draft-07-subset validator (pathminer.storage.schema.validate) covers the same feature set as tools.pcb_trace_resistance.validate_netsel plus a JSON-Schema array 'type' (nullable fields), rather than importing the legacy facade (wrong dependency direction, and out of write scope) or adding the third-party jsonschema dependency (pyproject.toml is out of write scope; the package declares no mandatory runtime dependencies). See ADR-004 section 1.",
+    "Schema-derived defaults are the SCHEMA_DEFAULT override level: schema/analysis_profile.schema.json's 'default' keywords are the single source; defaults_for()/analysis_profile_defaults()/net_selection_options_defaults() read them back in the AnalysisProfile shape and the flat v0.13 options shape respectively. Parity with the legacy DEFAULT_OPTIONS constant is asserted by test, not assumed. See ADR-004 section 2.",
+    "New schema files live in schema/ (singular, matching the directory that already exists and this session's owned write scope) using the existing file's snake_case '<kind>.schema.json' naming, with version carried in a 'schema_version' field rather than a filename suffix -- a deliberate, logged departure from the project specification's illustrative 'schemas/<kind>-v1.json' examples. See ADR-004 section 3.",
+    "No new 'selection' schema was created. pathminer/models/selection.py's own docstring states it mirrors schema/pcb_net_selection.schema.json and that binding is this session's job; schema.py adds that binding instead of a parallel schema. See ADR-004 section 4.",
+    "Net-selection version bump '0.1' (legacy, the only version real files carry) -> '1.0' (current) is a version-tag-only migration step (no field-level shape change), exercised now so the migration mechanism (read prior version, migrate in memory, report changes, write only on confirmation) is real and tested, not a stub. See ADR-004 section 5.",
+    "migration.finalize_migration() enforces the explicit-write confirmation gate but performs no file I/O; Session 11 owns atomic writes and will call this before persisting. See ADR-004 section 6.",
+    "captured_path/component_model/signal_channels schemas are defined now (matching the specification's S9.7-S9.10 worked examples) without a pathminer.models contract, since no domain contract for them exists yet (later capability sessions: M5, M8). See ADR-004 section 7.",
+    "No net-level operating override was added to schema/pcb_net_selection.schema.json, answering Session 09's open question: doing so would be a schema shape change beyond 'bind the existing schema to the existing contract', and v0.13 has no such concept to migrate losslessly from."
+  ],
+  "assumptions": [
+    "schema/analysis_profile.schema.json's field names and nesting follow pathminer.models.scenario.AnalysisProfile exactly (e.g. 'length_convention', not the project specification S9.6 example's 'barrel_length'), because the already-integrated Session 09 contract is the binding target and renaming its field for a naming nit would both exceed this session's write scope and contradict the integrated API. This is a spec-vs-integrated-contract naming discrepancy, logged rather than silently resolved (see 'Contradictions and deviations logged' below).",
+    "'Load/save' in QA-002's Done-when is read as the document<->domain-contract binding this session owns (schema validation + conversion functions), not literal disk I/O, since atomic file writes are explicitly DATA-001/Session 11 scope.",
+    "DATA-002's Done-when ('every persisted input ... validates before use or save') requires an actual save/load code path to demonstrate, which does not yet exist for any of its eight categories; schemas existing and validating correctly in tests is treated as 'implemented', not 'closed', consistent with how Session 09 treated ARCH-005 (capability not yet exercised by real callers is not yet demonstrated)."
+  ],
+  "deviations": [
+    "ARCH-009 and DATA-002 left 'implemented', not 'closed', though this session is their named closure owner. Reason: their exact Done-when clauses require tools/pcb_trace_resistance.py, pathminer/models/scenario.py, pathminer/analysis/builders/mesh.py (ARCH-009), and an actual persisted-input save/load path (DATA-002) that do not exist within this session's owned write scope. Per Session Execution Rules (no closure without evidence for the exact Done-when), these cannot be closed here. Logged rather than guessed; recommend routing to a scope-amended follow-up session or the sessions that naturally own those files (consumer wiring for ARCH-009; Session 11/13/14 for DATA-002).",
+    "New schema filenames (schema/<kind>.schema.json) depart from the project specification's illustrative 'schemas/<kind>-v1.json' layout, following the existing schema/pcb_net_selection.schema.json convention instead. See ADR-004 section 3.",
+    "schema/analysis_profile.schema.json's 'length_convention' field name departs from the project specification S9.6 example's 'barrel_length', matching the already-integrated pathminer.models.scenario.FabricationSettings.length_convention field instead. Logged per the source-of-truth-conflict rule rather than silently picking one name.",
+    "No CLI migration command was added (DATA-003's narrative mentions one as an alternative to interactive confirmation); the exact Done-when clause does not require it, and a CLI entry point is outside this session's owned write scope (no cli/ path is listed). finalize_migration()'s confirmed=True parameter is the hook a future CLI command would call.",
+    "No net-level operating override was added to the schema (Session 09's open question); see decisions."
+  ],
+  "known_issues": [
+    "pathminer.storage.schema / pathminer.storage.migration have no production consumer yet: tools/pcb_trace_resistance.py still uses its own DEFAULT_OPTIONS/validate_netsel, unchanged. Wiring the legacy facade, GUI, and CLI defaults to this schema layer is ARCH-009's remaining, not-yet-closed slice.",
+    "captured_path.schema.json / component_model.schema.json / signal_channels.schema.json have no pathminer.models contract and no migration logic -- they validate structurally (tested) but nothing in the codebase produces or consumes documents in their shape yet.",
+    "schema/project.schema.json binds conceptually to the persisted .pathminer/project.json file, not to pathminer.models.project.ProjectContext directly (that lean runtime handle has a different, narrower field set); Session 11's storage layer is expected to construct a ProjectContext from a validated project.json plus a resolved board path.",
+    "pathminer/storage/__init__.py's docstring lists planned modules project.py/atomic.py/migrate.py; this session added schema.py/migration.py instead (closer names, same intent). The docstring was not edited, since pathminer/storage/__init__.py is not in this session's owned write scope."
+  ],
+  "dependent_session_impact": [
+    "Session 11 (project storage, identifiers, provenance, atomic writes): call pathminer.storage.schema.validate_document before every save; construct ProjectContext from a validated project.json; call pathminer.storage.migration.migrate_net_selection/finalize_migration before overwriting a legacy selection file; this is where DATA-002's 'validates before use or save' Done-when becomes demonstrable for project/selection persistence.",
+    "Session 13 (headless runner, jobs): populate run_manifest.schema.json / result.schema.json documents from JobState/AnalysisResult and validate them before writing; this is where DATA-002 becomes demonstrable for run manifests and results.",
+    "Session 14 (report registry/renderers): consume result.schema.json-shaped documents; AnalysisResult.scenario's nested selection/profile documents are validated independently against net_selection/analysis_profile, by design (ADR-004 section on the result schema).",
+    "A follow-up session or scope amendment should point tools/pcb_trace_resistance.py's DEFAULT_OPTIONS, pathminer/models/scenario.py's FabricationSettings/AnalysisProfile field defaults, and pathminer/analysis/builders/mesh.py's defaults at pathminer.storage.schema.net_selection_options_defaults()/analysis_profile_defaults() to actually close ARCH-009.",
+    "A later M5 (system power paths), M8 (signal-return screening), or component/model-resolution session should add pathminer.models contracts for captured_path/component_model/signal_channels and bind them the way this session bound selection/profile."
+  ],
+  "recommended_next_action": "Coordinator review of this handoff and the diff on ai/session-10-claude-schemas-migration (base c6ee0d3, final b8954b7). On approval, integrate and open Session 11, carrying ARCH-009 and DATA-002 as implemented-not-closed pending the consumer-wiring and persisted-save-path work named in dependent_session_impact. No merge, push, rebase, or scope expansion was performed."
+}
