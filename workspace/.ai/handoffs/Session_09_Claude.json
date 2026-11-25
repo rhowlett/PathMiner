@@ -1,12 +1,12 @@
 {
   "session": 9,
   "ai": "Claude",
-  "model": "Opus-4.8 (initial, 09ad206) / Opus-5.5 (repair round 1, b32ef84)",
+  "model": "Opus-4.8 (initial, 09ad206) / Opus-5.5 (repair round 1, b32ef84) / Opus-4.8 (repair round 2, fed84e4)",
   "speed": "not-applicable",
   "effort": "high",
   "status": "READY_FOR_REVIEW",
   "base_commit": "bd1bfc88be6596a6511469cc7384716ae458eb44",
-  "final_commit": "b32ef846b1b6745218bad537578c1bbfcd82df8a",
+  "final_commit": "fed84e4ce3a95ff777630172d5a04446d858bdb8",
   "branch": "ai/session-09-claude-domain-contracts",
   "patch_checksum": null,
   "punch_items": [
@@ -14,7 +14,7 @@
       "id": "ARCH-005",
       "role": "closure owner",
       "status": "implemented",
-      "evidence": "All seven contracts defined as deeply immutable frozen dataclasses in pathminer/models/{project,selection,scenario,result,job}.py with invariants and named errors. Repair round 1 (coordinator CHANGES REQUESTED on 0e4a1ba) added deep freezing of all container fields, lossless v0.13 selection representation (OperatingOverride pair overrides, FabricationSettings, ReportSections, default_pair_rule, max_pairs_warn), AnalysisResult margins/units/effective_inputs/tool_hash/schema_hash, Verdict normalization, analysis-type and job-scenario agreement, ALLOWED_TRANSITIONS, and finite/integer input checks. tests/test_domain_contracts.py: 171 passed, including a contract-level proof that ai_reference/kicad_project_example/net_selection_PACK.json is representable and reads back unchanged. NOT marked closed: the exact Done-when clause is 'UI tabs exchange these objects rather than copying widget state', and no UI tabs exist yet (pathminer/ui/ is a stub; UI is built in Sessions 16-19). Recommend closure at the first UI session that exchanges these objects."
+      "evidence": "All seven contracts defined as deeply immutable frozen dataclasses in pathminer/models/{project,selection,scenario,result,job}.py with invariants and named errors. Repair round 1 (coordinator CHANGES REQUESTED on 0e4a1ba) added deep freezing of all container fields, lossless v0.13 selection representation (OperatingOverride pair overrides, FabricationSettings, ReportSections, default_pair_rule, max_pairs_warn), AnalysisResult margins/units/effective_inputs/tool_hash/schema_hash, Verdict normalization, analysis-type and job-scenario agreement, ALLOWED_TRANSITIONS, and finite/integer input checks. Repair round 2 (re-review of 18b8324, commit fed84e4) closed two deep-freeze bypasses in selection.py: FrozenMap now deep-freezes every value at construction (values only; enum keys preserved for JobState.ALLOWED_TRANSITIONS) so no caller-owned list/dict nested in a supplied value is aliased, and freeze() admits a frozen dataclass only when the new _is_deep_frozen() confirms every field is already immutable (rejecting one hiding a mutable list/dict), no longer relying solely on __dataclass_params__.frozen. tests/test_domain_contracts.py: 177 passed (6 new round-2 regressions), including a contract-level proof that ai_reference/kicad_project_example/net_selection_PACK.json is representable and reads back unchanged. Verified in the shared root venv /Users/Richard.Howlett/Documents/GitHub/.venv (Python 3.12.13, pytest 9.1.1): focused 177 passed, full 648 passed, selftest 118/118. NOT marked closed: the exact Done-when clause is 'UI tabs exchange these objects rather than copying widget state', and no UI tabs exist yet (pathminer/ui/ is a stub; UI is built in Sessions 16-19). Recommend closure at the first UI session that exchanges these objects."
     }
   ],
   "files": {
@@ -37,6 +37,7 @@
     "NEW pathminer.models.result: AnalysisResult, Verdict, ReasonCode, Confidence, SolverReport, EffectiveInput, ResultError",
     "NEW pathminer.models.job: JobState, JobStatus, ALLOWED_TRANSITIONS, JobError",
     "Repair round 1 changes vs 0e4a1ba (no external consumers existed): NetSelection.pairs is Optional[PairRule] defaulting to None (inherit) instead of ALL; NetSelection gains pair_overrides and override_for(); SelectionModel gains override_for(); AnalysisProfile gains fabrication, default_pair_rule, max_pairs_warn, report, and zone_model is now Optional[ZoneModel]; AnalysisResult gains units, margins, effective_inputs, tool_hash, schema_hash, effective(); container fields are FrozenMap/tuple rather than the caller's dict/list.",
+    "Repair round 2 changes vs 18b8324 (internal to selection.py; no public signature change): FrozenMap.__init__ gains keyword-only error/label params and now deep-freezes each value via freeze at construction (values only, keys unchanged); new module-private _is_deep_frozen() used by freeze() to admit a frozen dataclass only when every field is already immutable; freeze() raises the module's named error for a frozen dataclass holding a mutable field. FrozenMap and freeze keep the same public call signatures used by sibling modules.",
     "No existing pre-Session-09 API changed; pathminer/models/__init__.py deliberately untouched (reserved export hub)."
   ],
   "schemas_changed": [],
@@ -48,33 +49,21 @@
   ],
   "tests": [
     {
-      "command": "python -m pytest tests/test_domain_contracts.py  [Python 3.12.13 scratch venv: pytest 8.4.2, numpy, scipy, PySide6]",
+      "command": "python -m pytest tests/test_domain_contracts.py  [shared root venv /Users/Richard.Howlett/Documents/GitHub/.venv: Python 3.12.13, pytest 9.1.1, numpy 2.5.4, scipy 1.18.1, PySide6 present]",
       "exit_code": 0,
-      "result": "171 passed (was 60 at 0e4a1ba; +111 repair-round regression tests)",
-      "runtime_seconds": 0.07
+      "result": "177 passed (171 at 18b8324; +6 round-2 deep-freeze regression tests)",
+      "runtime_seconds": 0.09
     },
     {
-      "command": "python -m pytest  [same Python 3.12.13 venv]",
+      "command": "python -m pytest  [same shared root venv]",
       "exit_code": 0,
-      "result": "642 passed, 0 failed, 0 errors (base bd1bfc8 in the same venv: 471 passed)",
-      "runtime_seconds": 3.8
+      "result": "648 passed, 0 failed, 0 errors (full suite, no skips or collection errors; scipy + PySide6 present)",
+      "runtime_seconds": 4.13
     },
     {
-      "command": "python tools/pcb_trace_resistance.py --selftest  [same venv]",
+      "command": "python tools/pcb_trace_resistance.py --selftest  [same shared root venv]",
       "exit_code": 0,
       "result": "118/118 checks passed",
-      "runtime_seconds": null
-    },
-    {
-      "command": "python3 -m pytest --continue-on-collection-errors  [system Python 3.9.6, pytest 8.4.2, no scipy/PySide6]",
-      "exit_code": 1,
-      "result": "522 passed, 2 collection errors (tests/test_kicad_sexpr.py, tests/test_stackup.py: pytest 'classmethod' fixture AttributeError on Python 3.9). Environmental and pre-existing; files untouched by this session. Domain-contract tests all pass on 3.9.",
-      "runtime_seconds": 6.15
-    },
-    {
-      "command": "diff of FAILED/ERROR sets, current tree vs base bd1bfc8, python3.12 venv before PySide6 was installed (pytest 9.2.0 and 8.4.2)",
-      "exit_code": 0,
-      "result": "IDENTICAL failure/error sets at base and head in both runs (test_board_source fixture errors under pytest 9; test_compatibility selftest cases needing PySide6). No new failures introduced.",
       "runtime_seconds": null
     }
   ],
@@ -82,7 +71,8 @@
     "Contracts are serialization-neutral: the five modules import only the standard library and sibling contracts; no json/csv/pickle/schema/file-I/O. Binding to draft-07 schemas and .pathminer/ storage is Session 10/11 (ADR-004/005). An AST regression test enforces this.",
     "Every contract is a frozen dataclass with __post_init__ invariants and a module-specific named error (SelectionError/ScenarioError/ResultError/JobError/ProjectContextError), so tabs share one immutable instance without aliasing (ARCH-005 intent).",
     "Deep immutability (repair 1): every container field is copied and frozen in __post_init__ -- lists/tuples -> tuple, mappings -> FrozenMap (immutable, hashable, built from a private copy, not a view over the caller's dict), sets -> frozenset, recursively. Supported nested values: scalars, enums, frozen contracts, sequences, sets, string-keyed mappings; others rejected with the module's named error. A bare str where a sequence is expected is rejected. The shared freeze helpers live in selection.py (lowest owned module) because no new module is in scope.",
-    "Lossless selection (repair 2): contracts accept whatever pcb_net_selection.schema.json accepts. NetSelection.pairs None = inherit AnalysisProfile.default_pair_rule (v0.13 over.get('pairs', opts['pairs'])); from-source may omit source (v0.13 falls back to the first terminal); explicit may be empty; source/explicit_pairs retained under other rules. This intentionally REVERSES three stricter checks from 0e4a1ba (from-source requires source, explicit requires pairs, mismatched fields rejected) because they rejected schema-valid v0.13 files, contradicting plan M2 'import v0.13 net-selection JSON without loss'.",
+    "Deep-freeze bypass closure (repair round 2, fed84e4): FrozenMap is now deeply immutable by construction -- __init__ freezes every value through the freeze helper, so a caller-owned list becomes a tuple and a nested dict a FrozenMap, and an unsupported mutable value raises the named error; because the invariant now holds structurally, freeze() may accept an existing FrozenMap as-is. Only values are frozen so enum-keyed structural maps (JobState.ALLOWED_TRANSITIONS) keep working. Separately, freeze() no longer trusts __dataclass_params__.frozen alone: the new _is_deep_frozen() recursively checks that a frozen dataclass's every field is already immutable (scalar/enum/FrozenMap/tuple/frozenset/frozen-dataclass of immutables), and a frozen dataclass holding a mutable list/dict is rejected rather than aliased. Six regressions pin caller-owned nested containers, post-construction mutation attempts, the mutable-field frozen dataclass into EffectiveValue, acceptance of a fully-immutable frozen dataclass as-is, and preserved equality/hashability.",
+    "Lossless selection (repair 2 of round 1): contracts accept whatever pcb_net_selection.schema.json accepts. NetSelection.pairs None = inherit AnalysisProfile.default_pair_rule (v0.13 over.get('pairs', opts['pairs'])); from-source may omit source (v0.13 falls back to the first terminal); explicit may be empty; source/explicit_pairs retained under other rules. This intentionally REVERSES three stricter checks from 0e4a1ba (from-source requires source, explicit requires pairs, mismatched fields rejected) because they rejected schema-valid v0.13 files, contradicting plan M2 'import v0.13 net-selection JSON without loss'.",
     "Per-pair operating overrides are OperatingOverride (voltage_v, current_a, zone_model, mesh_pitch_mm; None = not overridden) in NetSelection.pair_overrides, keyed verbatim by the 'A>B' string; NetSelection.override_for replicates v0.13 forward-then-reversed lookup, including an empty forward entry falling through. Legacy options map onto AnalysisProfile (FabricationSettings, ReportSections, default_pair_rule, max_pairs_warn, signal_voltage_v -> source_voltage_v). Corrected the inaccurate 0e4a1ba docstring claim that net/pair overrides already lived in SelectionModel.",
     "AnalysisResult payload (repair 3): added margins (analysis-specific, beside voltage_margin_pct/delivered_pct), units (keys must name a metric or margin), effective_inputs (EffectiveInput: name + EffectiveValue, scoped run/net/pair, unique per scope) and tool_hash/schema_hash. S7.5 audit mapped each bullet to a field; the 0e4a1ba docstring's reference to a non-existent 'margins' field is now true. Numeric fields must be finite; an undefined margin is omitted, not NaN; resistances >= 0.",
     "Invariants (repair 4): Verdict.reasons normalized to a non-empty, non-repeating tuple with PASS exclusive; AnalysisResult.analysis_type must equal scenario.analysis_type; a SUCCEEDED JobState's result.scenario must equal the job's scenario; JobState.advance enforces ALLOWED_TRANSITIONS (PENDING -> RUNNING/CANCELLED/FAILED; RUNNING -> RUNNING/SUCCEEDED/FAILED/CANCELLED; terminal -> none). Physical inputs must be finite reals (bool/str/NaN/inf rejected) within domain bounds; graph counts must be non-negative int (floats including 2.0 and bool rejected).",
@@ -112,7 +102,7 @@
   "known_issues": [
     "Top-level convenience API (from pathminer.models import AnalysisResult, ...) not yet available; import from submodules until an integration session adds the __init__ re-exports.",
     "No JSON (de)serialization or schema binding yet for these contracts -- Session 10 must add versioned schemas and the v0.13 migration. The test-only projection in tests/test_domain_contracts.py proves representability, not migration.",
-    "Local environment: the Python 3.12 interpreter with pytest used by earlier sessions is no longer installed; results above came from a scratch venv (python3.12 + pytest 8.4.2, numpy, scipy, PySide6). System Python 3.9.6 has 2 pre-existing collection errors (test_kicad_sexpr.py, test_stackup.py) and pytest 9 produces 48 pre-existing fixture errors -- identical at base bd1bfc8 and unrelated to this session."
+    "Round-2 verification used the established shared root venv /Users/Richard.Howlett/Documents/GitHub/.venv (Python 3.12.13, pytest 9.1.1, full scipy + PySide6), which is now installed; the full suite is 648 passed with no skips or collection errors. Round 1's scratch-venv numbers are superseded. (System Python 3.9.6 still shows 2 pre-existing collection errors in test_kicad_sexpr.py/test_stackup.py from a pytest classmethod-fixture issue, present at base bd1bfc8 and unrelated to this session; the root venv does not exhibit them.)"
   ],
   "dependent_session_impact": [
     "Session 10 (schemas/defaults/migration): bind these contracts to versioned draft-07 schemas; implement the v0.13 selection migration following the ADR-002 mapping table (options -> AnalysisProfile, nets.<net>.pair_overrides -> OperatingOverride); persist _meta/_available_nets in the storage envelope; serialize AnalysisResult incl. effective_inputs, margins, units (ADR-007); decide whether to add a net-level operating override to the schema.",
@@ -122,5 +112,5 @@
     "Sessions 16-19 (UI): exchange these objects between tabs (this is where ARCH-005's Done-when is demonstrable -> recommend ARCH-005 closure there).",
     "Session 25 (verdicts/margins): may extend ReasonCode with additional power-analysis codes."
   ],
-  "recommended_next_action": "Coordinator re-review of repair round 1 (b32ef846) and this handoff; on approval, integrate and open Session 10, carrying ARCH-005 as implemented-not-closed until the first UI session that exchanges these contracts."
+  "recommended_next_action": "Coordinator re-review of repair round 2 (fed84e4) and this handoff; on approval, integrate and open Session 10, carrying ARCH-005 as implemented-not-closed until the first UI session that exchanges these contracts. No merge, push, advance, or scope expansion was performed."
 }
