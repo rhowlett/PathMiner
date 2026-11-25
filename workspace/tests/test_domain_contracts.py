@@ -1,4 +1,4 @@
-# v0.2
+# v0.3
 """Contract tests for the shared domain state (ARCH-005, Session 09).
 
 Covers the seven contracts defined in ``pathminer.models``:
@@ -62,6 +62,7 @@ from pathminer.models.selection import (
     SelectionError,
     SelectionModel,
     ZoneModel,
+    freeze,
 )
 
 
@@ -660,6 +661,109 @@ def test_frozen_map_value_semantics() -> None:
     assert copy.deepcopy(fm) == fm
     with pytest.raises(AttributeError):
         fm._data = {}  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# Deep-freeze bypass regressions (Session 09 repair round 2)
+#
+# Two prior bypasses let a mutable object survive inside a published contract:
+#   (1) FrozenMap kept a caller-owned list/dict nested in a supplied value;
+#   (2) freeze() admitted any frozen=True dataclass, even one holding a list.
+# These lock both doors shut and pin the preserved equality/hashability.
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class _FrozenButMutable:
+    """A ``frozen=True`` dataclass whose field is still a mutable list — frozen
+    attribute binding does not make it deeply immutable."""
+
+    items: list = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(frozen=True)
+class _FrozenImmutable:
+    """A ``frozen=True`` dataclass with only immutable fields — a legitimately
+    deep-immutable payload."""
+
+    label: str = "x"
+    values: tuple = ()
+
+
+def test_frozen_map_deep_freezes_caller_owned_values() -> None:
+    # Regression (1): a caller-owned list/dict nested in a value supplied to a
+    # FrozenMap must be normalized/frozen, never aliased.
+    owned_list = [1, 2]
+    owned_dict = {"k": ["x"]}
+    fm = FrozenMap({"seq": owned_list, "map": owned_dict})
+    owned_list.append(3)
+    owned_dict["k"].append("y")
+    owned_dict["new"] = 1
+    assert fm["seq"] == (1, 2)
+    assert isinstance(fm["map"], FrozenMap)
+    assert fm["map"] == {"k": ("x",)}
+    with pytest.raises(TypeError):
+        fm["seq"][0] = 9  # frozen tuple  # type: ignore[index]
+    with pytest.raises(TypeError):
+        fm["map"]["k2"] = 0  # frozen map  # type: ignore[index]
+
+
+def test_frozen_map_rejects_unsupported_nested_value() -> None:
+    with pytest.raises(SelectionError, match="unsupported type"):
+        FrozenMap({"bad": object()})
+
+
+def test_no_mutation_through_public_nested_values_after_construction() -> None:
+    # Regression (2): once a contract is built, nothing reachable through its
+    # public read path is mutable.
+    scen = AnalysisScenario(analysis_type="r", selection=SelectionModel(),
+                            overrides={"grid": {"pts": [1, 2]}})
+    assert scen.overrides["grid"]["pts"] == (1, 2)
+    with pytest.raises(TypeError):
+        scen.overrides["new"] = 1  # type: ignore[index]
+    with pytest.raises(TypeError):
+        scen.overrides["grid"]["new"] = 1  # type: ignore[index]
+    with pytest.raises(TypeError):
+        scen.overrides["grid"]["pts"][0] = 9  # type: ignore[index]
+
+
+def test_frozen_dataclass_with_mutable_field_rejected_by_effective_value() -> None:
+    # Regression (3): a frozen dataclass hiding a mutable list/dict must not be
+    # accepted as an EffectiveValue payload (or by freeze directly).
+    bad = _FrozenButMutable(items=[1, 2])
+    with pytest.raises(ScenarioError, match="mutable field"):
+        EffectiveValue(bad, OverrideLevel.PROFILE)
+    with pytest.raises(SelectionError, match="mutable field"):
+        freeze(bad)
+    nested_bad = _FrozenImmutable(label="p", values=(_FrozenButMutable([1]),))
+    with pytest.raises(SelectionError, match="mutable field"):
+        freeze(nested_bad)
+
+
+def test_frozen_dataclass_all_immutable_accepted_as_is() -> None:
+    good = _FrozenImmutable(label="p", values=(1, 2))
+    ev = EffectiveValue(good, OverrideLevel.PROFILE)
+    assert ev.value is good  # accepted unchanged — no normalization needed
+    assert freeze(good) is good
+
+
+def test_accepted_values_preserve_equality_and_hashability() -> None:
+    # Regression (4): accepted payloads keep documented equality/hashability.
+    good = _FrozenImmutable(label="p", values=(1, 2))
+    assert freeze(good) == good
+    assert hash(freeze(good)) == hash(good)
+
+    pr = PairRef("U1.1", "U2.2")
+    assert freeze(pr) is pr
+    assert hash(freeze(pr)) == hash(pr)
+
+    fm = freeze({"a": 1, "b": [2, 3]})
+    assert fm == {"a": 1, "b": (2, 3)}
+    assert hash(fm) == hash(FrozenMap({"a": 1, "b": (2, 3)}))
+
+    ov = OperatingOverride(current_a=1.0)
+    assert ov == OperatingOverride(current_a=1.0)
+    assert hash(ov) == hash(OperatingOverride(current_a=1.0))
 
 
 def test_contracts_with_containers_are_hashable_values() -> None:

@@ -1,4 +1,4 @@
-# v0.2
+# v0.3
 """pathminer.models.selection — the shared selection contract (ARCH-005).
 
 `SelectionModel` is the serialization-neutral vocabulary every layer uses to
@@ -91,16 +91,30 @@ class SelectionError(ValueError):
 class FrozenMap(Mapping):
     """An immutable, hashable, insertion-ordered mapping.
 
-    Built from a *private copy* of its input, so later mutation of the caller's
-    dict cannot reach it, and it exposes no mutating method. Values are expected
-    to be already frozen (see `freeze`); equality with any `Mapping` (including
-    a plain ``dict``) compares items, so ``FrozenMap({"a": 1}) == {"a": 1}``.
+    Built from a *private copy* of its input whose **values are deep-frozen**
+    by `freeze` at construction, so neither later mutation of the caller's dict
+    nor a mutable object nested inside a supplied value (a caller-owned list or
+    dict) can reach the published mapping; it also exposes no mutating method.
+    An unsupported mutable value is rejected with a named error rather than
+    stored. Keys are left as given (they must be hashable, like any mapping
+    key); both string keys — the neutral payload vocabulary — and enum keys —
+    used by structural maps such as ``JobState``'s transition table — are
+    supported. Equality with any `Mapping` (including a plain ``dict``) compares
+    items, so ``FrozenMap({"a": 1}) == {"a": 1}``.
+
+    Because every value is deep-frozen here, any `FrozenMap` instance is
+    transitively immutable by construction; `freeze` therefore accepts an
+    existing `FrozenMap` as-is without re-inspecting its values.
     """
 
     __slots__ = ("_data", "_hash")
 
-    def __init__(self, items: Any = ()) -> None:
-        object.__setattr__(self, "_data", dict(items))
+    def __init__(self, items: Any = (), *, error: Type[Exception] = SelectionError,
+                 label: str = "value") -> None:
+        data: dict = {}
+        for key, value in dict(items).items():
+            data[key] = freeze(value, error, f"{label}[{key!r}]")
+        object.__setattr__(self, "_data", data)
         object.__setattr__(self, "_hash", None)
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -133,6 +147,34 @@ class FrozenMap(Mapping):
 _SCALARS = (type(None), bool, int, float, str, Enum)
 
 
+def _is_deep_frozen(value: Any) -> bool:
+    """Return ``True`` iff *value* is **already** transitively immutable using
+    only supported, already-frozen contents — performing no normalization.
+
+    Used to admit a frozen dataclass payload only when every field is itself
+    immutable, rather than trusting ``type(value).__dataclass_params__.frozen``:
+    ``@dataclass(frozen=True)`` blocks attribute rebinding but a ``list`` or
+    ``dict`` field remains mutable in place, so ``frozen=True`` alone does not
+    establish deep immutability. Scalars, enums, and `FrozenMap` (whose values
+    are deep-frozen at construction) are immutable; a ``tuple``/``frozenset`` is
+    immutable only when every element is; a frozen dataclass only when every
+    field is. Everything else — plain ``list``/``dict``/``set``, byte buffers,
+    non-frozen dataclasses, arbitrary objects — is not.
+    """
+    if isinstance(value, _SCALARS):
+        return True
+    if isinstance(value, FrozenMap):
+        return True
+    if isinstance(value, (tuple, frozenset)):
+        return all(_is_deep_frozen(item) for item in value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        params = getattr(type(value), "__dataclass_params__", None)
+        if params is not None and params.frozen:
+            return all(_is_deep_frozen(getattr(value, f.name))
+                       for f in dataclasses.fields(value))
+    return False
+
+
 def freeze(value: Any, error: Type[Exception] = SelectionError,
            label: str = "value") -> Any:
     """Return a deep, immutable copy of *value*, or raise *error*.
@@ -141,27 +183,29 @@ def freeze(value: Any, error: Type[Exception] = SelectionError,
 
     - scalars: ``None``, ``bool``, ``int``, ``float``, ``str``, `Enum` members
       (returned as-is; they are immutable);
-    - frozen dataclass instances — the contracts themselves — whose own
-      ``__post_init__`` has already frozen their fields (returned as-is);
+    - frozen dataclass instances — the contracts themselves — but only when
+      every field is **already** immutable (checked with `_is_deep_frozen`,
+      not merely ``__dataclass_params__.frozen``); a frozen dataclass that
+      still holds a mutable ``list``/``dict`` field is rejected, since it
+      cannot be normalized in place without aliasing the caller's object;
+    - an existing `FrozenMap` (deep-frozen at construction) — returned as-is;
     - ``list`` / ``tuple`` → ``tuple`` of frozen items;
     - ``set`` / ``frozenset`` → ``frozenset`` of frozen items;
-    - any `Mapping` → `FrozenMap` with string keys and frozen values.
+    - any other `Mapping` → `FrozenMap` with string keys and deep-frozen values.
 
-    Anything else (arrays, mutable dataclasses, arbitrary objects, bytes-like
-    buffers) is rejected with *error* naming *label*: the contracts carry
-    references to large arrays, never the arrays themselves (S7.5).
+    Anything else (arrays, mutable/aliasing dataclasses, arbitrary objects,
+    bytes-like buffers) is rejected with *error* naming *label*: the contracts
+    carry references to large arrays, never the arrays themselves (S7.5).
     """
     if isinstance(value, _SCALARS):
         return value
     if isinstance(value, FrozenMap):
         return value
     if isinstance(value, Mapping):
-        out = {}
-        for key, item in value.items():
+        for key in value:
             if not isinstance(key, str):
                 raise error(f"{label} keys must be strings, not {type(key).__name__}")
-            out[key] = freeze(item, error, f"{label}[{key!r}]")
-        return FrozenMap(out)
+        return FrozenMap(value, error=error, label=label)
     if isinstance(value, (list, tuple)):
         return tuple(freeze(item, error, f"{label}[{i}]")
                      for i, item in enumerate(value))
@@ -170,7 +214,13 @@ def freeze(value: Any, error: Type[Exception] = SelectionError,
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         params = getattr(type(value), "__dataclass_params__", None)
         if params is not None and params.frozen:
-            return value
+            if _is_deep_frozen(value):
+                return value
+            raise error(
+                f"{label} is a frozen {type(value).__name__} but holds a "
+                "mutable field; a frozen dataclass is accepted only when all "
+                "its fields are already immutable"
+            )
     raise error(
         f"{label} has unsupported type {type(value).__name__}; contracts accept "
         "scalars, enums, frozen contracts, sequences, sets, and string-keyed "
