@@ -71,8 +71,41 @@
     "maps": { "type": "object", "default": {} },
     "effective_inputs": {
       "type": "array",
-      "items": { "type": "object" },
-      "default": []
+      "default": [],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "effective"],
+        "properties": {
+          "name": { "type": "string" },
+          "net": { "type": "string", "default": "" },
+          "pair": {
+            "type": ["string", "null"],
+            "default": null,
+            "description": "A 'SOURCE>SINK' pair reference, or null/absent for a run- or net-scoped entry. Coordinator review finding 3: this must be string-or-null, not merely falsy -- [], {}, false, and 0 are all rejected here rather than silently treated as null."
+          },
+          "effective": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["value", "source"],
+            "properties": {
+              "value": {
+                "description": "Any JSON value (EffectiveValue.value is polymorphic); non-finite numbers are rejected separately, recursively, by pathminer.storage.schema's validate_document."
+              },
+              "source": {
+                "enum": [
+                  "SCHEMA_DEFAULT",
+                  "PROJECT_DEFAULT",
+                  "PROFILE",
+                  "NET_OVERRIDE",
+                  "PAIR_OVERRIDE",
+                  "RUN_OVERRIDE"
+                ]
+              }
+            }
+          }
+        }
+      }
     },
     "warnings": { "type": "array", "items": { "type": "string" }, "default": [] },
     "assumptions": { "type": "array", "items": { "type": "string" }, "default": [] },

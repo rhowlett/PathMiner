@@ -404,17 +404,54 @@ def _embedded_schema(kind: str) -> Mapping[str, Any]:
     return embedded
 
 
+def _find_nonfinite(value: Any, path: str) -> List[str]:
+    """Recursively find a non-finite ``float`` (``NaN`` or +/-``Infinity``)
+    anywhere inside *value* -- for the open-ended / untyped document
+    positions a typed JSON Schema node cannot cover on its own (coordinator
+    review finding 3: "reject NaN and positive/negative infinity throughout
+    persisted document values, including open mappings, lists, overrides,
+    and provenance"). ``bool`` is excluded (it is never a float); legitimate
+    ``False``/``0``/``[]``/``{}``/``None`` values are left untouched --
+    only a genuinely non-finite float is an error.
+    """
+    if isinstance(value, bool):
+        return []
+    if isinstance(value, float) and not math.isfinite(value):
+        return [f"{path}: {value!r} must be a finite number"]
+    if isinstance(value, Mapping):
+        errors: List[str] = []
+        for key, item in value.items():
+            errors.extend(_find_nonfinite(item, f"{path}.{key}"))
+        return errors
+    if isinstance(value, (list, tuple)):
+        errors = []
+        for i, item in enumerate(value):
+            errors.extend(_find_nonfinite(item, f"{path}[{i}]"))
+        return errors
+    return []
+
+
 def validate_document(doc: Any, kind: str) -> None:
     """Validate *doc* against the named schema *kind*; raise `ValidationError`
     (DATA-002 Done-when: "every persisted input ... validates before use or
     save").
 
-    For ``kind == "result"``, this additionally validates the embedded
-    ``scenario.selection`` / ``scenario.profile`` sub-documents against their
-    own canonical schemas (finding 3) and, once the document is structurally
-    clean, the result's semantic invariants (finding 3; see
-    `_result_semantic_errors`). Every kind's declared version is checked
-    against what this build currently supports (finding 2).
+    For ``kind == "result"``, this additionally:
+
+    - validates the embedded ``scenario.selection`` / ``scenario.profile``
+      sub-documents against their own canonical schemas, *including* their
+      own version field when one is present (finding 3 originally, version
+      check added for finding 2: an embedded envelope stays optional, but a
+      declared version is still checked for syntax and support, not silently
+      accepted and discarded);
+    - recursively rejects non-finite numbers in the open-ended
+      ``scenario.overrides``, ``maps``, ``breakdown``, and each
+      ``effective_inputs[].effective.value`` position (finding 3);
+    - once the document is structurally clean, enforces the result's
+      semantic invariants (finding 3; see `_result_semantic_errors`).
+
+    Every kind's own declared version is checked against what this build
+    currently supports (finding 2).
     """
     errors = validate(doc, load_schema(kind))
     errors.extend(_check_supported_version(doc, kind))
@@ -428,12 +465,42 @@ def validate_document(doc: Any, kind: str) -> None:
                     validate(selection_doc, _embedded_schema("net_selection"),
                              "$.scenario.selection")
                 )
+                errors.extend(
+                    _check_supported_version(selection_doc, "net_selection",
+                                              "$.scenario.selection")
+                )
             profile_doc = scenario.get("profile")
             if isinstance(profile_doc, Mapping):
                 errors.extend(
                     validate(profile_doc, _embedded_schema("analysis_profile"),
                              "$.scenario.profile")
                 )
+                errors.extend(
+                    _check_supported_version(profile_doc, "analysis_profile",
+                                              "$.scenario.profile")
+                )
+            overrides_doc = scenario.get("overrides")
+            if isinstance(overrides_doc, Mapping):
+                errors.extend(_find_nonfinite(overrides_doc, "$.scenario.overrides"))
+
+        maps_doc = doc.get("maps")
+        if isinstance(maps_doc, Mapping):
+            errors.extend(_find_nonfinite(maps_doc, "$.maps"))
+
+        breakdown_doc = doc.get("breakdown")
+        if isinstance(breakdown_doc, list):
+            errors.extend(_find_nonfinite(breakdown_doc, "$.breakdown"))
+
+        for i, entry in enumerate(doc.get("effective_inputs") or []):
+            if not isinstance(entry, Mapping):
+                continue
+            effective_doc = entry.get("effective")
+            if isinstance(effective_doc, Mapping) and "value" in effective_doc:
+                errors.extend(
+                    _find_nonfinite(effective_doc["value"],
+                                     f"$.effective_inputs[{i}].effective.value")
+                )
+
         if not errors:
             errors.extend(_result_semantic_errors(doc))
 
@@ -494,7 +561,11 @@ def _result_semantic_errors(doc: Mapping[str, Any]) -> List[str]:
             source = OverrideLevel[effective_doc["source"]]
             value = EffectiveValue(value=effective_doc["value"], source=source)
             pair_text = entry.get("pair")
-            pair = PairRef.parse(pair_text) if pair_text else None
+            # `is not None`, not truthiness (coordinator review finding 3):
+            # a malformed-but-falsy value ("" -- the structural schema
+            # already rejects [], {}, False, 0 as not string-or-null) must
+            # still fail, not be silently normalized into "no pair".
+            pair = PairRef.parse(pair_text) if pair_text is not None else None
             effective_inputs.append(
                 EffectiveInput(
                     name=entry["name"],
@@ -610,10 +681,21 @@ def _analysis_profile_from_nested_dict(d: Mapping[str, Any]) -> AnalysisProfile:
     defaults (`default_analysis_profile`) and for an arbitrary document of
     that shape, such as a "result" document's embedded ``scenario.profile``
     (`analysis_profile_from_document`), so there is exactly one place that
-    maps this nesting onto `AnalysisProfile`."""
+    maps this nesting onto `AnalysisProfile`.
+
+    Maps every `AnalysisProfile` domain field the schema carries -- including
+    ``name``, ``fabrication_ref``, ``solver_backend``, ``thresholds``, and
+    ``min_confidence`` (coordinator review finding 1: these five were
+    previously dropped here, silently losing the document's declared values).
+    Storage-envelope keys (``schema_version``, ``id``, ``$schema``) are *not*
+    read here -- they are not `AnalysisProfile` fields; only the domain
+    content is mapped.
+    """
     fab = d.get("fabrication") or {}
     rep = d.get("report") or {}
     return AnalysisProfile(
+        name=d.get("name", ""),
+        fabrication_ref=d.get("fabrication_ref"),
         fabrication=FabricationSettings(
             plating_um=fab.get("plating_um"),
             hole_convention=fab.get("hole_convention"),
@@ -623,10 +705,13 @@ def _analysis_profile_from_nested_dict(d: Mapping[str, Any]) -> AnalysisProfile:
         ambient_c=d.get("ambient_c"),
         source_voltage_v=d.get("source_voltage_v"),
         current_a=d.get("current_a"),
+        solver_backend=d.get("solver_backend"),
         zone_model=d.get("zone_model"),
         mesh_pitch_mm=d.get("mesh_pitch_mm"),
         default_pair_rule=d.get("default_pair_rule"),
         max_pairs_warn=d.get("max_pairs_warn"),
+        thresholds=d.get("thresholds") or {},
+        min_confidence=d.get("min_confidence"),
         report=ReportSections(
             assumptions=rep.get("assumptions"),
             stackup=rep.get("stackup"),

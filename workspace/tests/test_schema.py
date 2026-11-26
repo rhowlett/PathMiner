@@ -692,6 +692,280 @@ def test_analysis_profile_document_rejects_infinite_current():
 
 
 # ---------------------------------------------------------------------------
+# Coordinator re-review finding 1: profile reader dropped five domain fields
+# ---------------------------------------------------------------------------
+
+
+def test_analysis_profile_from_document_maps_every_domain_field():
+    doc = {
+        "schema_version": "1.0",
+        "name": "nominal",
+        "fabrication_ref": "fabA",
+        "fabrication": {
+            "plating_um": 35.0,
+            "hole_convention": "finished",
+            "length_convention": "outer",
+            "outer_plating_adds": False,
+        },
+        "ambient_c": 40.0,
+        "source_voltage_v": 5.0,
+        "current_a": 2.0,
+        "solver_backend": "cg",
+        "zone_model": "mesh",
+        "mesh_pitch_mm": 0.5,
+        "default_pair_rule": "from-source",
+        "max_pairs_warn": 10,
+        "thresholds": {"voltage_margin_pct": 5.0, "parallel_warn_pct": 10.0},
+        "min_confidence": "high",
+        "report": {
+            "assumptions": False,
+            "stackup": False,
+            "selection": True,
+            "summary": False,
+            "detail": True,
+            "notes": False,
+        },
+    }
+    schema_mod.validate_document(doc, "analysis_profile")
+    profile = schema_mod.analysis_profile_from_document(doc)
+
+    # Previously dropped (coordinator review finding 1):
+    assert profile.name == "nominal"
+    assert profile.fabrication_ref == "fabA"
+    assert profile.solver_backend == "cg"
+    assert dict(profile.thresholds) == {
+        "voltage_margin_pct": 5.0,
+        "parallel_warn_pct": 10.0,
+    }
+    assert profile.min_confidence == "high"
+
+    # Every other field, including nested fabrication/report, non-default:
+    assert profile.fabrication.plating_um == 35.0
+    assert profile.fabrication.hole_convention.value == "finished"
+    assert profile.fabrication.length_convention.value == "outer"
+    assert profile.fabrication.outer_plating_adds is False
+    assert profile.ambient_c == 40.0
+    assert profile.source_voltage_v == 5.0
+    assert profile.current_a == 2.0
+    assert profile.zone_model.value == "mesh"
+    assert profile.mesh_pitch_mm == 0.5
+    assert profile.default_pair_rule.value == "from-source"
+    assert profile.max_pairs_warn == 10
+    assert profile.report.assumptions is False
+    assert profile.report.stackup is False
+    assert profile.report.selection is True
+    assert profile.report.summary is False
+    assert profile.report.detail is True
+    assert profile.report.notes is False
+
+
+def test_analysis_profile_from_document_keeps_storage_envelope_separate():
+    # schema_version / id / $schema are envelope fields, not AnalysisProfile
+    # fields; they must not leak into or shadow any domain field.
+    doc = {"schema_version": "1.0", "id": "an-id", "$schema": "x", "current_a": 3.0}
+    profile = schema_mod.analysis_profile_from_document(doc)
+    assert profile.current_a == 3.0
+    assert not hasattr(profile, "schema_version")
+    assert not hasattr(profile, "id")
+
+
+def test_result_semantic_validation_uses_the_complete_profile_snapshot():
+    # The result-document semantic pass (_result_semantic_errors) must build
+    # its AnalysisProfile the same complete way -- a bad previously-dropped
+    # field is not silently ignored inside an embedded result profile either.
+    doc = _result_doc()
+    doc["scenario"]["profile"] = {"min_confidence": "not-a-real-level"}
+    with pytest.raises(schema_mod.ValidationError):
+        schema_mod.validate_document(doc, "result")
+
+
+# ---------------------------------------------------------------------------
+# Coordinator re-review finding 2: embedded versions bypassed the check
+# ---------------------------------------------------------------------------
+
+
+def test_result_document_rejects_unsupported_embedded_profile_version():
+    doc = _result_doc()
+    doc["scenario"]["profile"] = {"schema_version": "999.0"}
+    with pytest.raises(schema_mod.ValidationError) as exc:
+        schema_mod.validate_document(doc, "result")
+    assert any("unsupported" in e for e in exc.value.errors)
+
+
+def test_result_document_rejects_unsupported_embedded_selection_version():
+    doc = _result_doc()
+    doc["scenario"]["selection"] = {"_meta": {"version": "999.0"}}
+    with pytest.raises(schema_mod.ValidationError) as exc:
+        schema_mod.validate_document(doc, "result")
+    assert any("unsupported" in e for e in exc.value.errors)
+
+
+def test_result_document_rejects_malformed_embedded_selection_version():
+    doc = _result_doc()
+    doc["scenario"]["selection"] = {"_meta": {"version": "vv0.1"}}
+    with pytest.raises(schema_mod.ValidationError) as exc:
+        schema_mod.validate_document(doc, "result")
+    assert any("well-formed" in e for e in exc.value.errors)
+
+
+def test_result_document_accepts_supported_embedded_versions():
+    doc = _result_doc()
+    doc["scenario"]["profile"] = {"schema_version": "1.0", "current_a": 1.0}
+    doc["scenario"]["selection"] = {"_meta": {"version": "0.1"}, "select": ["*"]}
+    schema_mod.validate_document(doc, "result")  # must not raise
+
+
+def test_result_document_accepts_embedded_documents_with_no_version_at_all():
+    # Embedded envelopes remain optional (coordinator re-review finding 2).
+    doc = _result_doc()
+    doc["scenario"]["profile"] = {"current_a": 1.0}
+    doc["scenario"]["selection"] = {"select": ["*"]}
+    schema_mod.validate_document(doc, "result")  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# Coordinator re-review finding 3: nested provenance / nonfinite bypass
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_pair", [[], {}, False, 0])
+def test_result_document_rejects_malformed_falsey_pair_values(bad_pair):
+    doc = _result_doc(effective_inputs=[{
+        "name": "current_a",
+        "effective": {"value": 2, "source": "PROFILE"},
+        "pair": bad_pair,
+    }])
+    with pytest.raises(schema_mod.ValidationError):
+        schema_mod.validate_document(doc, "result")
+
+
+def test_result_document_accepts_null_or_absent_pair():
+    doc = _result_doc(effective_inputs=[{
+        "name": "current_a",
+        "effective": {"value": 2, "source": "PROFILE"},
+        "pair": None,
+    }])
+    schema_mod.validate_document(doc, "result")  # must not raise
+
+    doc2 = _result_doc(effective_inputs=[{
+        "name": "current_a",
+        "effective": {"value": 2, "source": "PROFILE"},
+    }])
+    schema_mod.validate_document(doc2, "result")  # must not raise
+
+
+def test_result_document_accepts_a_real_pair_string():
+    doc = _result_doc(effective_inputs=[{
+        "name": "current_a",
+        "net": "/SPI_CLK",
+        "effective": {"value": 2, "source": "PAIR_OVERRIDE"},
+        "pair": "U1.12>U4.3",
+    }])
+    schema_mod.validate_document(doc, "result")  # must not raise
+
+
+def test_result_document_rejects_unknown_key_in_effective_input_entry():
+    doc = _result_doc(effective_inputs=[{
+        "name": "current_a",
+        "effective": {"value": 2, "source": "PROFILE"},
+        "unexpected_key": "x",
+    }])
+    with pytest.raises(schema_mod.ValidationError) as exc:
+        schema_mod.validate_document(doc, "result")
+    assert any("unexpected_key" in e for e in exc.value.errors)
+
+
+def test_result_document_rejects_unknown_key_in_nested_effective_object():
+    doc = _result_doc(effective_inputs=[{
+        "name": "current_a",
+        "effective": {"value": 2, "source": "PROFILE", "unexpected": "y"},
+    }])
+    with pytest.raises(schema_mod.ValidationError) as exc:
+        schema_mod.validate_document(doc, "result")
+    assert any("unexpected" in e for e in exc.value.errors)
+
+
+def test_result_document_rejects_nan_in_scenario_overrides():
+    doc = _result_doc()
+    doc["scenario"]["overrides"] = {"current_a": float("nan")}
+    with pytest.raises(schema_mod.ValidationError):
+        schema_mod.validate_document(doc, "result")
+
+
+def test_result_document_rejects_infinity_in_maps():
+    doc = _result_doc(maps={"loss": float("inf")})
+    with pytest.raises(schema_mod.ValidationError):
+        schema_mod.validate_document(doc, "result")
+
+
+def test_result_document_rejects_nan_nested_inside_breakdown():
+    doc = _result_doc(breakdown=[{"segment": "a", "ohms": float("nan")}])
+    with pytest.raises(schema_mod.ValidationError):
+        schema_mod.validate_document(doc, "result")
+
+
+def test_result_document_rejects_nan_in_effective_input_value():
+    doc = _result_doc(effective_inputs=[{
+        "name": "current_a",
+        "effective": {"value": float("nan"), "source": "PROFILE"},
+    }])
+    with pytest.raises(schema_mod.ValidationError):
+        schema_mod.validate_document(doc, "result")
+
+
+def test_result_document_rejects_nan_nested_deep_inside_an_override_list():
+    doc = _result_doc()
+    doc["scenario"]["overrides"] = {"waypoints": [1.0, {"value": float("inf")}]}
+    with pytest.raises(schema_mod.ValidationError):
+        schema_mod.validate_document(doc, "result")
+
+
+@pytest.mark.parametrize("legit_value", [False, 0, 0.0, [], {}, None, ""])
+def test_result_document_preserves_legitimate_falsey_effective_values(legit_value):
+    # Preserve legitimate false/zero/empty containers/null -- only a
+    # genuinely non-finite float is rejected, never a falsey-but-valid one.
+    doc = _result_doc(effective_inputs=[{
+        "name": "current_a",
+        "effective": {"value": legit_value, "source": "PROFILE"},
+    }])
+    schema_mod.validate_document(doc, "result")  # must not raise
+
+
+def test_result_document_preserves_legitimate_zero_and_empty_in_overrides_and_maps():
+    doc = _result_doc(maps={"empty": {}, "falsey": False, "zero": 0})
+    doc["scenario"]["overrides"] = {"flag": False, "count": 0, "items": []}
+    schema_mod.validate_document(doc, "result")  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# Coordinator re-review finding 4: analysis_profile $schema still rejected
+# ---------------------------------------------------------------------------
+
+
+def test_analysis_profile_schema_permits_schema_field():
+    doc = {
+        "schema_version": "1.0",
+        "$schema": "../schemas/analysis-profile-v1.json",
+        "name": "nominal_25c",
+        "ambient_c": 25.0,
+        "fabrication": {
+            "plating_um": 18.0,
+            "hole_convention": "bit",
+            "length_convention": "centre",
+            "outer_plating_adds": True,
+        },
+    }
+    schema_mod.validate_document(doc, "analysis_profile")  # must not raise
+
+
+def test_analysis_profile_schema_still_rejects_an_unknown_field():
+    doc = {"schema_version": "1.0", "$schema": "x", "bogus_unknown_field": True}
+    with pytest.raises(schema_mod.ValidationError) as exc:
+        schema_mod.validate_document(doc, "analysis_profile")
+    assert any("bogus_unknown_field" in e for e in exc.value.errors)
+
+
+# ---------------------------------------------------------------------------
 # Coordinator review finding 5: schema/specification contract mismatches
 # ---------------------------------------------------------------------------
 

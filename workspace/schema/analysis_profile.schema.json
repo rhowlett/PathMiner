@@ -7,6 +7,10 @@
   "additionalProperties": false,
   "required": ["schema_version"],
   "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "An optional JSON Schema reference for editor tooling (S9.6 example). Independent of the field-naming deviation noted in ADR-004 -- permitting '$schema' here does not change any other accepted/rejected field (coordinator review finding 4)."
+    },
     "schema_version": {
       "type": "string",
       "pattern": "^v?\\d+\\.\\d+(\\.\\d+)?$",
