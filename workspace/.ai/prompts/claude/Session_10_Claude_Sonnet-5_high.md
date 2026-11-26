@@ -57,6 +57,7 @@ Higher-priority sources win. Do not silently resolve a contradiction; record it 
 You may create or modify only these areas unless the coordinator grants a written scope amendment:
 
 - schema/
+- pyproject.toml
 - pathminer/storage/schema.py
 - pathminer/storage/migration.py
 - tests/test_schema.py
