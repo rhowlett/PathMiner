@@ -42,6 +42,14 @@ own semantic invariants by constructing the real `pathminer.models.result` /
 ``__post_init__`` checks, rather than restating those invariants a second time
 in JSON Schema.
 
+Repair round 2 (coordinator re-review of commit 4888004): ``validate_document``
+now scans the *entire* document for non-finite numbers in a single
+whole-document `_find_nonfinite` walk, for every kind -- not a set of named
+"result"-only positions assumed to already be the right shape. The old
+per-field scans both missed unlisted positions (e.g. an unknown key under
+``scenario``) and crashed with a raw ``TypeError`` on a structurally
+malformed value (e.g. ``effective_inputs`` given as an int, not a list).
+
 Layer contract (ARCH-002): imports the standard library and sibling
 ``pathminer.models`` contracts only. No Qt, wx, KiCad.
 """
@@ -436,19 +444,28 @@ def validate_document(doc: Any, kind: str) -> None:
     (DATA-002 Done-when: "every persisted input ... validates before use or
     save").
 
-    For ``kind == "result"``, this additionally:
+    For ``kind == "result"``, this additionally validates the embedded
+    ``scenario.selection`` / ``scenario.profile`` sub-documents against their
+    own canonical schemas, *including* their own version field when one is
+    present (finding 3 originally, version check added for finding 2: an
+    embedded envelope stays optional, but a declared version is still checked
+    for syntax and support, not silently accepted and discarded).
 
-    - validates the embedded ``scenario.selection`` / ``scenario.profile``
-      sub-documents against their own canonical schemas, *including* their
-      own version field when one is present (finding 3 originally, version
-      check added for finding 2: an embedded envelope stays optional, but a
-      declared version is still checked for syntax and support, not silently
-      accepted and discarded);
-    - recursively rejects non-finite numbers in the open-ended
-      ``scenario.overrides``, ``maps``, ``breakdown``, and each
-      ``effective_inputs[].effective.value`` position (finding 3);
-    - once the document is structurally clean, enforces the result's
-      semantic invariants (finding 3; see `_result_semantic_errors`).
+    For every kind, this recursively rejects non-finite numbers anywhere in
+    *doc* (coordinator re-review finding: the previous scan only walked a
+    handful of named "result" positions by assuming their shape -- e.g.
+    ``enumerate()``-ing ``effective_inputs`` without checking it was actually
+    a list -- so a structurally malformed document (``effective_inputs: 1``)
+    raised a raw ``TypeError`` instead of `ValidationError`, and an
+    unlisted position such as ``scenario.<anything>`` never got scanned at
+    all. A single whole-document walk with `_find_nonfinite` has no such
+    per-field blind spot and never assumes a value's shape, since it checks
+    ``isinstance`` before recursing into it).
+
+    Once the document is structurally clean (schema shape, version, and
+    non-finite checks all pass), a "result" document's semantic invariants
+    are enforced (see `_result_semantic_errors`); malformed data never
+    reaches that stage.
 
     Every kind's own declared version is checked against what this build
     currently supports (finding 2).
@@ -479,30 +496,11 @@ def validate_document(doc: Any, kind: str) -> None:
                     _check_supported_version(profile_doc, "analysis_profile",
                                               "$.scenario.profile")
                 )
-            overrides_doc = scenario.get("overrides")
-            if isinstance(overrides_doc, Mapping):
-                errors.extend(_find_nonfinite(overrides_doc, "$.scenario.overrides"))
 
-        maps_doc = doc.get("maps")
-        if isinstance(maps_doc, Mapping):
-            errors.extend(_find_nonfinite(maps_doc, "$.maps"))
+    errors.extend(_find_nonfinite(doc, "$"))
 
-        breakdown_doc = doc.get("breakdown")
-        if isinstance(breakdown_doc, list):
-            errors.extend(_find_nonfinite(breakdown_doc, "$.breakdown"))
-
-        for i, entry in enumerate(doc.get("effective_inputs") or []):
-            if not isinstance(entry, Mapping):
-                continue
-            effective_doc = entry.get("effective")
-            if isinstance(effective_doc, Mapping) and "value" in effective_doc:
-                errors.extend(
-                    _find_nonfinite(effective_doc["value"],
-                                     f"$.effective_inputs[{i}].effective.value")
-                )
-
-        if not errors:
-            errors.extend(_result_semantic_errors(doc))
+    if kind == "result" and isinstance(doc, Mapping) and not errors:
+        errors.extend(_result_semantic_errors(doc))
 
     if errors:
         raise ValidationError(errors)

@@ -938,6 +938,82 @@ def test_result_document_preserves_legitimate_zero_and_empty_in_overrides_and_ma
 
 
 # ---------------------------------------------------------------------------
+# Coordinator re-review of 4888004: nonfinite scan must be whole-document and
+# safe over already-malformed structural shapes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_effective_inputs", [1, True, 1.5])
+def test_result_document_rejects_non_array_effective_inputs_without_crashing(
+    bad_effective_inputs,
+):
+    # The old per-field nonfinite scan assumed `effective_inputs` was already
+    # a list and `enumerate()`-ed it unconditionally, so a malformed (but
+    # truthy, non-array) value crashed with a raw TypeError instead of the
+    # public ValidationError the structural check should have produced.
+    doc = _result_doc(effective_inputs=bad_effective_inputs)
+    with pytest.raises(schema_mod.ValidationError) as exc:
+        schema_mod.validate_document(doc, "result")
+    assert any("effective_inputs" in e for e in exc.value.errors)
+
+
+def test_result_document_rejects_nan_in_an_unlisted_scenario_key():
+    # The scenario schema allows additional properties, but the old scan only
+    # visited scenario.overrides by name -- an unlisted key's nested NaN
+    # passed through unnoticed.
+    doc = _result_doc()
+    doc["scenario"]["extra"] = {"n": float("nan")}
+    with pytest.raises(schema_mod.ValidationError) as exc:
+        schema_mod.validate_document(doc, "result")
+    assert any("scenario.extra.n" in e for e in exc.value.errors)
+
+
+def test_result_document_rejects_nan_at_an_unknown_top_level_key():
+    # Document-wide: a nonfinite value nested under a key the schema does not
+    # even recognise is still caught (alongside the unexpected-key error).
+    doc = _result_doc()
+    doc["some_future_key"] = {"nested": [float("nan")]}
+    with pytest.raises(schema_mod.ValidationError) as exc:
+        schema_mod.validate_document(doc, "result")
+    assert any("some_future_key.nested[0]" in e for e in exc.value.errors)
+
+
+def test_result_document_rejects_positive_infinity_document_wide():
+    doc = _result_doc(maps={"loss": float("inf")})
+    with pytest.raises(schema_mod.ValidationError) as exc:
+        schema_mod.validate_document(doc, "result")
+    assert any("maps.loss" in e for e in exc.value.errors)
+
+
+def test_result_document_rejects_negative_infinity_document_wide():
+    doc = _result_doc()
+    doc["scenario"]["overrides"] = {"waypoints": [1.0, {"value": float("-inf")}]}
+    with pytest.raises(schema_mod.ValidationError) as exc:
+        schema_mod.validate_document(doc, "result")
+    assert any("waypoints[1].value" in e for e in exc.value.errors)
+
+
+def test_result_document_nonfinite_check_does_not_mask_structural_errors():
+    # A structurally malformed field (run_id given as an int, not a string)
+    # is still reported, even once the nonfinite scan runs document-wide
+    # over the same doc.
+    doc = _result_doc(run_id=123)
+    with pytest.raises(schema_mod.ValidationError) as exc:
+        schema_mod.validate_document(doc, "result")
+    assert any("run_id" in e for e in exc.value.errors)
+
+
+def test_result_document_still_passes_semantic_checks_after_whole_document_scan():
+    # The happy path (previously covered by the per-field scans) keeps
+    # working under the single whole-document walk.
+    doc = _result_doc(effective_inputs=[{
+        "name": "current_a",
+        "effective": {"value": 1.0, "source": "PROFILE"},
+    }])
+    schema_mod.validate_document(doc, "result")  # must not raise
+
+
+# ---------------------------------------------------------------------------
 # Coordinator re-review finding 4: analysis_profile $schema still rejected
 # ---------------------------------------------------------------------------
 
