@@ -1,0 +1,45 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.invalid/project.schema.json",
+  "title": "PathMiner project metadata (.pathminer/project.json)",
+  "description": "Project specification S9.5. Schema-version-controlled metadata for one .pathminer/ project directory. Binds to pathminer.models.project.ProjectContext at the storage layer (Session 11); this file itself carries no path-resolution logic.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "project_id", "kicad_project"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "An optional JSON Schema reference for editor tooling (S9.5 example). Resolved by normal URI resolution relative to this file; unrelated to the path-base rule below (S9.3)."
+    },
+    "schema_version": {
+      "type": "string",
+      "pattern": "^v?\\d+\\.\\d+(\\.\\d+)?$",
+      "default": "1.0"
+    },
+    "project_id": {
+      "type": "string",
+      "description": "A human-stable identifier for the project (S9.4); not a path."
+    },
+    "kicad_project": {
+      "type": "string",
+      "description": "Path to the .kicad_pro file, relative to the KiCad project directory (S9.3: 'application path fields are relative to the KiCad project directory, regardless of which JSON file contains them'), not to this project.json file."
+    },
+    "default_profile": {
+      "type": "string",
+      "description": "Path to the default analysis-profile file, relative to the KiCad project directory (S9.3), not to this project.json file."
+    },
+    "model_sources": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "created_by": {
+      "type": "string",
+      "default": "PathMiner"
+    },
+    "notes": {
+      "type": "string",
+      "default": ""
+    }
+  }
+}

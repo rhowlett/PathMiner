@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.invalid/component_model.schema.json",
+  "title": "PathMiner lean component-model sidecar",
+  "description": "Project specification S9.8/S9.9 (forward-defined; no pathminer.models contract exists yet -- component/model resolution is a later capability session). Schema-only, as with captured_path.schema.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id", "match", "class", "pins"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "An optional JSON Schema reference for editor tooling (S9.8 example)."
+    },
+    "schema_version": {
+      "type": "string",
+      "pattern": "^v?\\d+\\.\\d+(\\.\\d+)?$",
+      "default": "1.0"
+    },
+    "id": { "type": "string" },
+    "match": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mpn": { "type": "string" },
+        "footprint": { "type": "string" },
+        "value": { "type": "string" }
+      }
+    },
+    "class": { "type": "string" },
+    "duty_cycle": { "type": "number", "minimum": 0, "maximum": 1, "default": 1.0 },
+    "pins": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["role"],
+        "properties": {
+          "role": {
+            "enum": ["source", "sink", "power", "ground", "signal", "control", "passive"]
+          },
+          "voltage_v": { "type": "number" },
+          "current_a": { "type": "number" },
+          "power_w": { "type": "number" },
+          "resistance_ohms": { "type": "number", "minimum": 0 },
+          "capacitance_f": { "type": "number", "minimum": 0 },
+          "min_voltage_v": { "type": "number" },
+          "model_ref": { "type": "string" }
+        }
+      }
+    },
+    "bridges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from", "to", "model"],
+        "properties": {
+          "from": { "type": "string" },
+          "to": { "type": "string" },
+          "model": { "type": "string" },
+          "ohms": { "type": "number", "minimum": 0 },
+          "conditions": { "type": "string" }
+        }
+      },
+      "default": []
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": { "type": "string" },
+        "revision": { "type": "string" }
+      }
+    }
+  }
+}
