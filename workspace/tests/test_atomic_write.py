@@ -1,4 +1,4 @@
-# v0.1
+# v0.2
 """tests/test_atomic_write.py — Session 11 (DATA-008; project specification
 S9.3, S9.12).
 
@@ -12,6 +12,15 @@ document never touches disk), an interrupted write at two different points
 file, no orphaned temp file surviving a failure, and `expected_hash`
 conflict detection (S9.12: "detect unsaved external changes before
 overwrite").
+
+Repair round (coordinator review of commit d5433aa) adds: `schema_kind` is
+now required on `atomic_write_json`/`read_json` (the separately-named
+`*_unvalidated` escape hatch is tested on its own), `canonical_json` rejects
+NaN/Infinity unconditionally, the `NO_GUARD` sentinel is distinguished from
+an explicit `expected_hash=None` ("I expect this file to not exist yet"),
+and the destination is rechecked immediately before the final rename (an
+external edit landing during this write's own `fsync` is now caught, not
+only one landing before the write began).
 """
 
 from __future__ import annotations
@@ -76,10 +85,74 @@ def test_atomic_write_json_leaves_no_temp_file_behind_on_success(tmp_path: Path)
     assert [p.name for p in tmp_path.iterdir()] == ["project.json"]
 
 
-def test_atomic_write_json_creates_missing_parent_directories(tmp_path: Path) -> None:
+def test_atomic_write_json_unvalidated_creates_missing_parent_directories(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "profiles" / "nominal_25c.json"
-    json_store.atomic_write_json(path, {"ok": True}, schema_kind=None)
+    json_store.atomic_write_json_unvalidated(path, {"ok": True})
     assert path.is_file()
+
+
+# ---------------------------------------------------------------------------
+# schema_kind is required; *_unvalidated is the separately-named escape hatch
+# (group 3 repair: the previous schema_kind=None default let a write/read
+# silently skip validation)
+# ---------------------------------------------------------------------------
+
+
+def test_atomic_write_json_requires_a_schema_kind(tmp_path: Path) -> None:
+    with pytest.raises(TypeError):
+        json_store.atomic_write_json(tmp_path / "x.json", {"ok": True})  # type: ignore[call-arg]
+
+
+def test_read_json_requires_a_schema_kind(tmp_path: Path) -> None:
+    path = tmp_path / "x.json"
+    path.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(TypeError):
+        json_store.read_json(path)  # type: ignore[call-arg]
+
+
+def test_read_json_unvalidated_round_trips_an_unregistered_document(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "raw.json"
+    json_store.atomic_write_json_unvalidated(path, {"anything": [1, 2, 3]})
+    assert json_store.read_json_unvalidated(path) == {"anything": [1, 2, 3]}
+
+
+# ---------------------------------------------------------------------------
+# canonical_json rejects NaN/Infinity unconditionally (group 3 repair)
+# ---------------------------------------------------------------------------
+
+
+def test_canonical_json_rejects_nan() -> None:
+    with pytest.raises(json_store.JsonStoreError):
+        json_store.canonical_json({"current_a": float("nan")})
+
+
+def test_canonical_json_rejects_infinity() -> None:
+    with pytest.raises(json_store.JsonStoreError):
+        json_store.canonical_json({"current_a": float("inf")})
+
+
+def test_atomic_write_json_unvalidated_rejects_nonfinite_and_writes_nothing(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "raw.json"
+    with pytest.raises(json_store.JsonStoreError):
+        json_store.atomic_write_json_unvalidated(path, {"current_a": float("nan")})
+    assert not path.exists()
+
+
+def test_atomic_write_json_unvalidated_preserves_previous_file_on_nonfinite_failure(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "raw.json"
+    json_store.atomic_write_json_unvalidated(path, {"ok": True})
+    before = path.read_bytes()
+    with pytest.raises(json_store.JsonStoreError):
+        json_store.atomic_write_json_unvalidated(path, {"ok": float("inf")})
+    assert path.read_bytes() == before
 
 
 # ---------------------------------------------------------------------------
@@ -173,7 +246,7 @@ def test_interrupted_write_to_a_brand_new_path_leaves_no_partial_file(
     monkeypatch.setattr(os, "fsync", lambda fd: (_ for _ in ()).throw(OSError("boom")))
 
     with pytest.raises(OSError):
-        json_store.atomic_write_json(path, {"ok": True}, schema_kind=None)
+        json_store.atomic_write_json_unvalidated(path, {"ok": True})
 
     assert not path.exists()
     assert list(path.parent.iterdir()) == []
@@ -216,7 +289,87 @@ def test_file_hash_is_none_for_a_missing_file(tmp_path: Path) -> None:
 
 
 def test_expected_hash_none_allows_writing_a_brand_new_file(tmp_path: Path) -> None:
+    # expected_hash=None means "I expect this file to not exist yet"; a
+    # truly brand-new path satisfies that.
     path = tmp_path / "project.json"
     assert json_store.file_hash(path) is None
     json_store.atomic_write_json(path, _valid_project_document(), schema_kind="project")
     assert path.is_file()
+
+
+# ---------------------------------------------------------------------------
+# NO_GUARD vs. an explicit expected_hash=None (group 4 repair: a missing-file
+# expectation must not be indistinguishable from "no guard requested")
+# ---------------------------------------------------------------------------
+
+
+def test_omitting_expected_hash_allows_a_blind_overwrite(tmp_path: Path) -> None:
+    path = tmp_path / "project.json"
+    good = _valid_project_document()
+    json_store.atomic_write_json(path, good, schema_kind="project")
+
+    other = dict(good)
+    other["notes"] = "overwritten with no guard requested at all"
+    json_store.atomic_write_json(path, other, schema_kind="project")  # no expected_hash
+
+    assert json.loads(path.read_text(encoding="utf-8"))["notes"] == other["notes"]
+
+
+def test_expected_hash_none_rejects_write_when_another_writer_created_the_file(
+    tmp_path: Path,
+) -> None:
+    # Coordinator repro A: file_hash(missing) is None, so expected_hash=None
+    # must still guard against an intervening create -- it is not merely
+    # "no guard."
+    path = tmp_path / "project.json"
+    good = _valid_project_document()
+    json_store.atomic_write_json(path, good, schema_kind="project")  # another writer
+
+    with pytest.raises(json_store.ConflictError):
+        json_store.atomic_write_json(path, good, schema_kind="project", expected_hash=None)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == good
+
+
+# ---------------------------------------------------------------------------
+# Recheck immediately before the rename (group 4 repro B: a hash match
+# checked only before the temp-file write let a race during fsync go
+# undetected)
+# ---------------------------------------------------------------------------
+
+
+def test_expected_hash_conflict_detected_for_an_external_edit_during_fsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "project.json"
+    good = _valid_project_document()
+    json_store.atomic_write_json(path, good, schema_kind="project")
+    current_hash = json_store.file_hash(path)
+
+    real_fsync = os.fsync
+
+    def _fsync_then_external_edit(fd: int) -> None:
+        real_fsync(fd)
+        # An external editor races in between our fsync and our
+        # recheck-before-replace.
+        path.write_text("external edit\n", encoding="utf-8")
+
+    monkeypatch.setattr(os, "fsync", _fsync_then_external_edit)
+
+    other = dict(good)
+    other["notes"] = "must not land"
+    with pytest.raises(json_store.ConflictError):
+        json_store.atomic_write_json(
+            path, other, schema_kind="project", expected_hash=current_hash
+        )
+
+    # The external edit survives; our write did not clobber it, and no temp
+    # or lock file was left behind.
+    assert path.read_text(encoding="utf-8") == "external edit\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["project.json"]
+
+
+def test_no_lock_file_survives_a_successful_write(tmp_path: Path) -> None:
+    path = tmp_path / "project.json"
+    json_store.atomic_write_json(path, _valid_project_document(), schema_kind="project")
+    assert [p.name for p in tmp_path.iterdir()] == ["project.json"]
