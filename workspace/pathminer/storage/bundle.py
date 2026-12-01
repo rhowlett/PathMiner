@@ -257,7 +257,11 @@ def _classify_archive_path(archive_path: str) -> Optional[str]:
     """Return the registered schema kind for *archive_path*, or ``None`` if
     the path is not a recognised schema-validated document.
 
-    Recognised patterns (all case-sensitive POSIX paths):
+    Round 4: normalises *archive_path* to lowercase before all comparisons so
+    that alternate-case reserved names (e.g. ``RESULTS/x/manifest.json``) are
+    classified the same as their canonical lowercase counterparts.
+
+    Recognised patterns (matched case-insensitively):
     - ``project.json``                       → ``project``
     - ``profiles/<name>.json``               → ``analysis_profile``
     - ``selections/<name>.json``             → ``net_selection``
@@ -265,10 +269,12 @@ def _classify_archive_path(archive_path: str) -> Optional[str]:
     - ``components/<name>.json``             → ``component_model``
     - ``signals/<name>.json``                → ``signal_channels``
     - ``results/<run-id>/manifest.json``     → ``run_manifest``
+    - ``results/<run-id>/result.json``       → ``result``
     """
-    if archive_path in _EXACT_SCHEMA_KIND:
-        return _EXACT_SCHEMA_KIND[archive_path]
-    parts = tuple(PurePosixPath(archive_path).parts)
+    lower = archive_path.lower()
+    if lower in _EXACT_SCHEMA_KIND:
+        return _EXACT_SCHEMA_KIND[lower]
+    parts = tuple(PurePosixPath(lower).parts)
     if len(parts) == 2 and parts[1].endswith(".json"):
         prefix_map: Dict[str, str] = {
             "profiles": "analysis_profile",
@@ -292,6 +298,35 @@ def _classify_archive_path(archive_path: str) -> Optional[str]:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _canonicalize_input_ref(key: str) -> Optional[str]:
+    """Normalize an input_hashes key to canonical POSIX form for the bundle
+    dependency check (round 4 portable identity policy).
+
+    Returns ``None`` for keys that are invalid (backslash, absolute path, or
+    traversal) — these are silently skipped in the dependency check since the
+    write-time validator (``_validate_run_manifest``) rejects them before they
+    can appear in a legitimately exported bundle.
+
+    For crafted bundles, strips redundant '.' components (including leading './')
+    and empty components from redundant separators so that './profiles/x.json'
+    and 'profiles//x.json' both resolve to 'profiles/x.json'.
+    """
+    if "\\" in key:
+        return None
+    if posixpath.isabs(key) or ntpath.isabs(key):
+        return None
+    canonical_parts: List[str] = []
+    for comp in key.split("/"):
+        if comp == "..":
+            return None  # traversal — cannot safely normalize
+        if comp == "" or comp == ".":
+            continue   # skip empty (redundant separator) and dot components
+        canonical_parts.append(comp)
+    if not canonical_parts:
+        return None
+    return "/".join(canonical_parts)
 
 
 def _collect_dir(source_dir: Path, archive_prefix: str) -> List[Tuple[Path, str]]:
@@ -421,6 +456,24 @@ def _verify_zip(zf: zipfile.ZipFile, archive_name: str) -> Dict[str, Any]:
             + ", ".join(repr(n) for n in duplicate_names[:5])
         )
 
+    # Round 4: case-insensitive collision detection (portable identity policy).
+    # On case-insensitive filesystems (macOS HFS+, Windows NTFS) 'project.json'
+    # and 'PROJECT.JSON' address the same file, so both cannot coexist in one
+    # archive.  Detect this on case-sensitive hosts too so the policy is universal.
+    lowercase_seen: set = set()
+    ci_duplicates: List[str] = []
+    for name in zip_names:
+        lower_name = name.lower()
+        if lower_name in lowercase_seen:
+            ci_duplicates.append(name)
+        lowercase_seen.add(lower_name)
+    if ci_duplicates:
+        raise BundleError(
+            f"{archive_name}: zip contains case-insensitive duplicate entries "
+            f"(would collide on case-insensitive filesystems): "
+            + ", ".join(repr(n) for n in ci_duplicates[:5])
+        )
+
     if BUNDLE_MANIFEST_NAME not in zip_name_set:
         raise BundleError(
             f"{archive_name}: missing required '{BUNDLE_MANIFEST_NAME}'"
@@ -484,7 +537,9 @@ def _verify_zip(zf: zipfile.ZipFile, archive_name: str) -> Dict[str, Any]:
                     continue
 
             # Application-policy checks for specific entries.
-            if archive_path == "project.json" and isinstance(doc, dict):
+            # Round 4: use archive_path.lower() for identity so uppercase reserved
+            # names (e.g. 'PROJECT.JSON') are treated the same as their canonical forms.
+            if archive_path.lower() == "project.json" and isinstance(doc, dict):
                 # Round 3: check ALL application-path fields (not just kicad_project).
                 for _app_field in _PROJECT_APP_PATH_FIELDS:
                     _app_val = doc.get(_app_field)
@@ -498,8 +553,9 @@ def _verify_zip(zf: zipfile.ZipFile, archive_name: str) -> Dict[str, Any]:
             if kind == "run_manifest" and isinstance(doc, dict):
                 # Round 3: delegate full application validation to
                 # _validate_run_manifest (identity + path safety + provenance).
-                # This replaces the hand-written identity-only check and
-                # ensures the same rules apply inside a bundle as on disk.
+                # Round 4: extract dir_run_id from the ORIGINAL (non-lowercased)
+                # path so the identity check works correctly — run IDs contain
+                # uppercase 'T' separators that must not be lowercased.
                 parts_rm = tuple(PurePosixPath(archive_path).parts)
                 dir_run_id = parts_rm[1] if len(parts_rm) == 3 else None
                 try:
@@ -527,7 +583,11 @@ def _verify_zip(zf: zipfile.ZipFile, archive_name: str) -> Dict[str, Any]:
     # paths fall under a bundled subdirectory are present in the bundle with
     # matching checksums.  External files (e.g. .kicad_pcb board files that
     # live outside .pathminer/) are not bundled and are exempt from this check.
-    bundled_checksums = {entry.get("path", ""): entry.get("sha256", "") for entry in entries}
+    # Round 4: build bundled_checksums with lowercase keys (portable identity
+    # policy) so that alternate-case archive paths are found correctly.
+    bundled_checksums = {
+        entry.get("path", "").lower(): entry.get("sha256", "") for entry in entries
+    }
     for manifest_doc in run_manifests_collected:
         input_hashes = manifest_doc.get("input_hashes")
         if not isinstance(input_hashes, dict):
@@ -536,17 +596,25 @@ def _verify_zip(zf: zipfile.ZipFile, archive_name: str) -> Dict[str, Any]:
         for input_path, expected_hash in input_hashes.items():
             if not isinstance(input_path, str):
                 continue
-            if any(input_path.startswith(prefix) for prefix in _BUNDLED_PREFIXES):
-                if input_path not in bundled_checksums:
+            # Round 4: normalize the key to canonical form before the prefix check
+            # so that './profiles/x.json' and 'Profiles/x.json' are both detected
+            # as references to bundled files.  Invalid keys (backslash, traversal)
+            # return None and are skipped — the write-time validator catches them.
+            canonical_input = _canonicalize_input_ref(input_path)
+            if canonical_input is None:
+                continue
+            canonical_lower = canonical_input.lower()
+            if any(canonical_lower.startswith(prefix) for prefix in _BUNDLED_PREFIXES):
+                if canonical_lower not in bundled_checksums:
                     mismatches.append(
                         f"run {run_id_str!r}: input_hashes references bundled "
                         f"file {input_path!r} which is absent from the bundle"
                     )
-                elif expected_hash and bundled_checksums[input_path] != expected_hash:
+                elif expected_hash and bundled_checksums[canonical_lower] != expected_hash:
                     mismatches.append(
                         f"run {run_id_str!r}: input_hashes[{input_path!r}] "
                         f"hash mismatch: expected {expected_hash!r}, "
-                        f"bundle has {bundled_checksums[input_path]!r}"
+                        f"bundle has {bundled_checksums[canonical_lower]!r}"
                     )
 
     if mismatches:
@@ -807,8 +875,12 @@ def import_bundle(
         archive_path = entry["path"]
         expected_sha256 = entry["sha256"]
 
+        # Round 4: use the lowercase canonical form for destination computation and
+        # all immutability / classification checks (portable identity policy).
+        canonical_ap = archive_path.lower()
+
         # Destination containment check (symlink escape — Group 2 repair).
-        dest = target_layout.root / Path(archive_path)
+        dest = target_layout.root / Path(canonical_ap)
         try:
             if dest.exists():
                 dest_resolved = dest.resolve()
@@ -826,7 +898,9 @@ def import_bundle(
 
         # Whole-run immutability (round 2): ALL files in a completed run dir
         # are protected once results/<run-id>/manifest.json exists.
-        parts_ap = tuple(PurePosixPath(archive_path).parts)
+        # Round 4: use canonical_ap (lowercase) so 'RESULTS/rid/file' is also
+        # protected when the lowercase run manifest exists on disk.
+        parts_ap = tuple(PurePosixPath(canonical_ap).parts)
         if len(parts_ap) >= 2 and parts_ap[0] == "results":
             run_id_in_archive = parts_ap[1]
             run_manifest_on_disk = (
@@ -868,7 +942,8 @@ def import_bundle(
                 continue
 
             data = file_bytes[archive_path]
-            dest = target_layout.root / Path(archive_path)
+            # Round 4: use canonical (lowercase) destination for portable installs.
+            dest = target_layout.root / Path(archive_path.lower())
             dest.parent.mkdir(parents=True, exist_ok=True)
 
             prior: Optional[bytes] = dest.read_bytes() if dest.exists() else None

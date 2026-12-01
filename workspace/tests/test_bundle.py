@@ -95,8 +95,8 @@ def _cancelled_manifest(run_id: str) -> dict:
 
 
 def _succeeded_manifest(run_id: str) -> dict:
-    """Minimal valid manifest for a completed 'succeeded' run (round 3: includes
-    board_path in addition to all round-2 S9.11 required provenance fields)."""
+    """Minimal valid manifest for a completed 'succeeded' run (round 4: adds
+    package_version and solver_version to the round-3 required fields)."""
     return {
         "schema_version": "1.0",
         "run_id": run_id,
@@ -107,10 +107,12 @@ def _succeeded_manifest(run_id: str) -> dict:
         "result_hash": "def456",
         "tool_version": "0.14.0",
         "backend": "dense",
+        "package_version": "0.14.0",
         "input_hashes": {},
         "schema_versions": {"run_manifest": "1.0"},
         "settings": {},
         "runtime_s": 1.23,
+        "solver_version": "",
     }
 
 
@@ -1418,4 +1420,174 @@ def test_regression_input_hash_bundled_file_hash_mismatch_rejected(
                 zout.writestr(ap, data)
 
     with pytest.raises(BundleError, match="hash mismatch|input_hashes"):
+        verify_bundle(tampered)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — round 4 (Areas 1-3: case policy, input refs, provenance)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_case_insensitive_archive_duplicate_rejected(tmp_path: Path):
+    """A bundle with two entries differing only by case must be rejected.
+
+    Defect (pre-repair): _verify_zip only detected exact-string duplicates;
+    'project.json' and 'PROJECT.JSON' were treated as distinct entries even on
+    case-insensitive filesystems where they address the same file.
+    """
+    proj_data = json.dumps({"schema_version": "1.0"}).encode()
+    proj_sha = hashlib.sha256(proj_data).hexdigest()
+    upper_data = json.dumps({"evil": True}).encode()
+    upper_sha = hashlib.sha256(upper_data).hexdigest()
+
+    bm = {
+        "schema_version": "1.0",
+        "bundle_id": "abc",
+        "created_at": "2026-12-01T00:00:00Z",
+        "tool_version": "",
+        "entries": [
+            {"path": "project.json", "sha256": proj_sha},
+            {"path": "PROJECT.JSON", "sha256": upper_sha},
+        ],
+    }
+    bad = tmp_path / "ci_dup.pathminer.bundle"
+    with zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm))
+        zf.writestr("project.json", proj_data)
+        zf.writestr("PROJECT.JSON", upper_data)
+
+    with pytest.raises(BundleError, match="case|duplicate|insensitive"):
+        verify_bundle(bad)
+
+
+def test_regression_uppercase_results_manifest_classified(
+    tmp_path: Path, layout, bundle_path
+):
+    """An archive entry at 'RESULTS/<id>/manifest.json' must be classified as
+    run_manifest and schema-validated, not silently accepted as unknown JSON.
+
+    Defect (pre-repair): _classify_archive_path was case-sensitive; 'RESULTS/...'
+    returned None, so {} passed schema validation and the immutability branch
+    never fired for uppercase paths on import.
+    """
+    export_bundle(layout, bundle_path)
+
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    rid = "2026-12-01T00-00-00-deadbeef"
+    empty_manifest = json.dumps({}).encode()
+    empty_sha = hashlib.sha256(empty_manifest).hexdigest()
+
+    upper_key = f"RESULTS/{rid}/manifest.json"
+    all_data[upper_key] = empty_manifest
+    bm_doc["entries"].append({"path": upper_key, "sha256": empty_sha})
+
+    tampered = tmp_path / "uppercase_results.pathminer.bundle"
+    with zipfile.ZipFile(tampered, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="schema|validation|run_manifest|manifest"):
+        verify_bundle(tampered)
+
+
+def test_regression_input_hash_dot_prefix_bypasses_dependency_check(
+    tmp_path: Path, layout, bundle_path
+):
+    """A run manifest claiming './profiles/absent.json' must NOT bypass the
+    bundle dependency check due to the leading './'.
+
+    Defect (pre-repair): the dependency check used startswith('profiles/') which
+    fails for './profiles/...'; the leading './' caused the path to be treated as
+    external, allowing a missing bundled file to pass verify_bundle undetected.
+    """
+    rid = generate_run_id()
+    write_manifest(layout, _cancelled_manifest(rid))
+    export_bundle(layout, bundle_path, include_results=True)
+
+    dot_ref_hash = "a" * 64
+    tampered_manifest = json.dumps({
+        "schema_version": "1.0",
+        "run_id": rid,
+        "timestamp": "2026-12-01T00:00:00Z",
+        "status": "cancelled",
+        "input_hashes": {"./profiles/absent.json": dot_ref_hash},
+    }).encode()
+    tampered_sha = hashlib.sha256(tampered_manifest).hexdigest()
+
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    mkey = f"results/{rid}/manifest.json"
+    all_data[mkey] = tampered_manifest
+    for entry in bm_doc["entries"]:
+        if entry["path"] == mkey:
+            entry["sha256"] = tampered_sha
+
+    tampered_bundle = tmp_path / "dot_prefix.pathminer.bundle"
+    with zipfile.ZipFile(tampered_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="absent|missing|input_hashes|profiles"):
+        verify_bundle(tampered_bundle)
+
+
+def test_regression_run_manifest_missing_package_version_rejected_by_verify(
+    tmp_path: Path, layout, bundle_path
+):
+    """verify_bundle must reject a succeeded run manifest missing 'package_version'.
+
+    Defect (pre-repair): 'package_version' was not in _REQUIRED_NON_EMPTY['succeeded'];
+    _validate_run_manifest accepted succeeded manifests without it, so verify_bundle
+    also passed — the S9.11 package provenance requirement went unenforced.
+    """
+    rid = generate_run_id()
+    write_manifest(layout, _cancelled_manifest(rid))
+    export_bundle(layout, bundle_path, include_results=True)
+
+    bad_manifest = json.dumps({
+        "schema_version": "1.0",
+        "run_id": rid,
+        "timestamp": "2026-12-01T00:00:00Z",
+        "status": "succeeded",
+        "board_path": "board/MyBoard.kicad_pcb",
+        "board_hash": "abc123",
+        "result_hash": "def456",
+        "tool_version": "0.14.0",
+        "backend": "dense",
+        # package_version intentionally omitted
+        "input_hashes": {},
+        "schema_versions": {"run_manifest": "1.0"},
+        "settings": {},
+        "runtime_s": 1.23,
+        "solver_version": "",
+    }).encode()
+    bad_sha = hashlib.sha256(bad_manifest).hexdigest()
+
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    mkey = f"results/{rid}/manifest.json"
+    all_data[mkey] = bad_manifest
+    for entry in bm_doc["entries"]:
+        if entry["path"] == mkey:
+            entry["sha256"] = bad_sha
+
+    tampered = tmp_path / "no_pkg_ver.pathminer.bundle"
+    with zipfile.ZipFile(tampered, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="package_version|provenance|application"):
         verify_bundle(tampered)

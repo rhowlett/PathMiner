@@ -79,14 +79,19 @@ PathLike = Union[str, Path]
 
 # Fields that must be PRESENT AND NON-EMPTY for each status (S9.11 provenance).
 _REQUIRED_NON_EMPTY: Mapping[str, List[str]] = {
-    "succeeded": ["board_path", "board_hash", "result_hash", "tool_version", "backend"],
+    "succeeded": [
+        "board_path", "board_hash", "result_hash", "tool_version", "backend",
+        "package_version",
+    ],
     "failed": ["board_hash", "tool_version"],
     "cancelled": [],
 }
 
 # Fields that must be PRESENT (key exists; value may be empty/falsy) for each status.
+# solver_version must be present but may be '' for backends without an external solver;
+# the explicit empty string documents the deliberate policy choice (S9.11 round 4).
 _REQUIRED_PRESENT: Mapping[str, List[str]] = {
-    "succeeded": ["input_hashes", "schema_versions", "settings", "runtime_s"],
+    "succeeded": ["input_hashes", "schema_versions", "settings", "runtime_s", "solver_version"],
     "failed": [],
     "cancelled": [],
 }
@@ -233,11 +238,30 @@ def _validate_run_manifest(
     input_hashes = manifest.get("input_hashes")
     if input_hashes is not None and isinstance(input_hashes, dict):
         for key in input_hashes:
-            if isinstance(key, str) and _is_absolute_path(key):
+            if not isinstance(key, str):
+                continue
+            if _is_absolute_path(key):
                 raise RunStorageError(
                     f"manifest 'input_hashes' key must be a relative path, "
                     f"not absolute: {key!r}"
                 )
+            # Round 4: also reject backslashes, '..' traversal, and non-canonical
+            # dot components (including leading './' prefix) — these alias
+            # bundled paths in a way the dependency check cannot detect.
+            if "\\" in key:
+                raise RunStorageError(
+                    f"manifest 'input_hashes' key must not contain backslashes: {key!r}"
+                )
+            for _comp in key.split("/"):
+                if _comp == "..":
+                    raise RunStorageError(
+                        f"manifest 'input_hashes' key must not contain '..': {key!r}"
+                    )
+                if _comp == ".":
+                    raise RunStorageError(
+                        f"manifest 'input_hashes' key must be canonical "
+                        f"(no '.' components, including leading './'): {key!r}"
+                    )
 
     # 4. Provenance: completed-run metadata requirements (S9.11).
     status = manifest.get("status")

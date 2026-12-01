@@ -75,8 +75,8 @@ def _minimal_manifest(run_id: str) -> dict:
 
 
 def _succeeded_manifest(run_id: str) -> dict:
-    """Minimal valid manifest for a completed 'succeeded' run (round 3: includes
-    board_path in addition to all round-2 S9.11 required provenance fields)."""
+    """Minimal valid manifest for a completed 'succeeded' run (round 4: adds
+    package_version and solver_version to the round-3 required fields)."""
     return {
         "schema_version": "1.0",
         "run_id": run_id,
@@ -87,10 +87,12 @@ def _succeeded_manifest(run_id: str) -> dict:
         "result_hash": "def456",
         "tool_version": "0.14.0",
         "backend": "dense",
+        "package_version": "0.14.0",
         "input_hashes": {},
         "schema_versions": {"run_manifest": "1.0"},
         "settings": {},
         "runtime_s": 1.23,
+        "solver_version": "",
     }
 
 
@@ -701,10 +703,12 @@ def test_regression_succeeded_requires_input_hashes(layout):
             "result_hash": "def456",
             "tool_version": "0.14.0",
             "backend": "dense",
+            "package_version": "0.14.0",
             # input_hashes intentionally omitted
             "schema_versions": {"run_manifest": "1.0"},
             "settings": {},
             "runtime_s": 1.23,
+            "solver_version": "",
         })
 
 
@@ -722,10 +726,12 @@ def test_regression_succeeded_requires_schema_versions(layout):
             "result_hash": "def456",
             "tool_version": "0.14.0",
             "backend": "dense",
+            "package_version": "0.14.0",
             "input_hashes": {},
             # schema_versions intentionally omitted
             "settings": {},
             "runtime_s": 1.23,
+            "solver_version": "",
         })
 
 
@@ -743,10 +749,12 @@ def test_regression_succeeded_requires_settings(layout):
             "result_hash": "def456",
             "tool_version": "0.14.0",
             "backend": "dense",
+            "package_version": "0.14.0",
             "input_hashes": {},
             "schema_versions": {"run_manifest": "1.0"},
             # settings intentionally omitted
             "runtime_s": 1.23,
+            "solver_version": "",
         })
 
 
@@ -764,10 +772,12 @@ def test_regression_succeeded_requires_runtime_s(layout):
             "result_hash": "def456",
             "tool_version": "0.14.0",
             "backend": "dense",
+            "package_version": "0.14.0",
             "input_hashes": {},
             "schema_versions": {"run_manifest": "1.0"},
             "settings": {},
             # runtime_s intentionally omitted
+            "solver_version": "",
         })
 
 
@@ -895,3 +905,116 @@ def test_regression_run_alias_inside_results_rejected(layout, tmp_path: Path):
 
     with pytest.raises(RunStorageError, match="alias|name.*expected|resolve"):
         create_run_dir(layout, alias_rid)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — round 4 (Areas 1-3: provenance, input-ref aliases)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_succeeded_requires_package_version(layout):
+    """A 'succeeded' manifest missing 'package_version' must be rejected (round 4).
+
+    Defect (pre-repair): 'package_version' was absent from _REQUIRED_NON_EMPTY
+    for 'succeeded' status; a succeeded manifest with no package provenance passed
+    write_manifest, leaving S9.11's package-version requirement unenforceable.
+    """
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match="package_version"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "succeeded",
+            "board_path": "board/MyBoard.kicad_pcb",
+            "board_hash": "abc123",
+            "result_hash": "def456",
+            "tool_version": "0.14.0",
+            "backend": "dense",
+            # package_version intentionally omitted
+            "input_hashes": {},
+            "schema_versions": {"run_manifest": "1.0"},
+            "settings": {},
+            "runtime_s": 1.23,
+            "solver_version": "",
+        })
+
+
+def test_regression_succeeded_requires_solver_version(layout):
+    """A 'succeeded' manifest missing the 'solver_version' key must be rejected (round 4).
+
+    Defect (pre-repair): 'solver_version' was not in _REQUIRED_PRESENT for
+    'succeeded'; the field could be omitted entirely rather than explicitly
+    set to '' for backends without an external solver, leaving the policy undocumented.
+    """
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match="solver_version"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "succeeded",
+            "board_path": "board/MyBoard.kicad_pcb",
+            "board_hash": "abc123",
+            "result_hash": "def456",
+            "tool_version": "0.14.0",
+            "backend": "dense",
+            "package_version": "0.14.0",
+            "input_hashes": {},
+            "schema_versions": {"run_manifest": "1.0"},
+            "settings": {},
+            "runtime_s": 1.23,
+            # solver_version intentionally omitted
+        })
+
+
+def test_regression_load_manifest_rejects_missing_package_version(tmp_path: Path):
+    """load_manifest must raise for a 'succeeded' manifest missing 'package_version' (round 4).
+
+    Defect (pre-repair): package_version enforcement was missing on both write and
+    read; a manifest written directly to disk without it was loaded silently.
+    """
+    import json
+
+    dir_name = "2026-11-30T00-00-00-aaaabbbb"
+    run_dir = tmp_path / dir_name
+    run_dir.mkdir()
+    manifest_file = run_dir / "manifest.json"
+    manifest_file.write_text(json.dumps({
+        "schema_version": "1.0",
+        "run_id": dir_name,
+        "timestamp": "2026-11-30T00:00:00Z",
+        "status": "succeeded",
+        "board_path": "board/MyBoard.kicad_pcb",
+        "board_hash": "abc123",
+        "result_hash": "def456",
+        "tool_version": "0.14.0",
+        "backend": "dense",
+        # package_version intentionally omitted
+        "input_hashes": {},
+        "schema_versions": {"run_manifest": "1.0"},
+        "settings": {},
+        "runtime_s": 1.23,
+        "solver_version": "",
+    }))
+    with pytest.raises(RunStorageError, match="package_version"):
+        load_manifest(run_dir)
+
+
+def test_regression_input_hash_key_dot_prefix_rejected(layout):
+    """An input_hashes key with a leading './' must be rejected at write time (round 4).
+
+    Defect (pre-repair): only absolute keys were rejected; './profiles/absent.json'
+    was stored verbatim and the bundle dependency check's startswith('profiles/')
+    comparison silently skipped the aliased path, leaving a missing bundled file
+    undetected at verify_bundle time.
+    """
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match=r"\./|dot|canonical|components"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "cancelled",
+            "input_hashes": {"./profiles/absent.json": "a" * 64},
+        })
