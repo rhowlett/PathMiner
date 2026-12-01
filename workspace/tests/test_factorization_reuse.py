@@ -1,0 +1,291 @@
+# v0.1
+"""Tests for pathminer.analysis.resistance factorization reuse (Session 13, ARCH-007).
+
+ARCH-007 Done-when: "batch runtime scales primarily with graph construction plus
+inexpensive pair solves." These tests prove:
+
+    * a batch of pairs on one net factors the graph ONCE and back-solves each
+      pair from that single factorization (``factor_count == components``,
+      ``reuse_count == pairs - components``);
+    * the factorized back-solve equals the network layer's per-pair solve
+      (``two_terminal_resistance``) to solver precision, across series, parallel,
+      bridge, ladder-like, and meshed-grid networks and every backend;
+    * the dense, SciPy, and CG factorizations agree on the same network;
+    * bad pairs raise the SAME named errors as a per-pair solve;
+    * the factorization cache is keyed by the effective model (net, model, pitch)
+      and builds the graph once per key.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from pathminer.analysis.model_selection import select_model
+from pathminer.analysis.resistance import (
+    FactorizationCache,
+    FactorizedNetwork,
+    effective_model_key,
+)
+from pathminer.core.network import ResistorNetwork
+from pathminer.core.solver import (
+    DENSE_NODE_LIMIT,
+    HAVE_SCIPY,
+    two_terminal_resistance,
+)
+
+# ---------------------------------------------------------------------------
+# Representative networks (node keys + the V11 hand answers used elsewhere)
+# ---------------------------------------------------------------------------
+
+SERIES = [(0, 1, 1.0), (1, 2, 2.0), (2, 3, 3.0)]            # R(0,3) = 6
+PARALLEL = [(0, 1, 2.0), (0, 1, 3.0)]                        # R(0,1) = 1.2
+BRIDGE = [("A", "B", 1.0), ("B", "D", 1.0), ("A", "C", 1.0),
+          ("C", "D", 1.0), ("B", "C", 1.0)]                 # unbalanced bridge
+LADDER = [(("A", 0.0), ("A", 1.0), 1.0), (("A", 1.0), ("A", 2.0), 1.0),
+          (("A", 0.0), ("B", 0.0), 0.5), (("A", 2.0), ("B", 2.0), 0.5),
+          (("B", 0.0), ("B", 1.0), 1.0), (("B", 1.0), ("B", 2.0), 1.0)]
+
+
+def _grid(side):
+    edges = []
+    for r in range(side):
+        for c in range(side):
+            if c + 1 < side:
+                edges.append(((r, c), (r, c + 1), 1.0))
+            if r + 1 < side:
+                edges.append(((r, c), (r + 1, c), 1.0))
+    return edges
+
+
+def _all_node_pairs(edges):
+    nodes = sorted({u for u, _v, _r in edges} | {v for _u, v, _r in edges}, key=str)
+    return [(a, b) for i, a in enumerate(nodes) for b in nodes[i + 1:]]
+
+
+# ---------------------------------------------------------------------------
+# Numerical equivalence: factorized back-solve == per-pair solve
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("edges", [SERIES, PARALLEL, BRIDGE, LADDER])
+def test_factorized_matches_per_pair_solve(edges):
+    """Every pair, solved from one factorization, matches the per-pair dispatcher."""
+    fn = FactorizedNetwork(edges)
+    for a, b in _all_node_pairs(edges):
+        ref = two_terminal_resistance(edges, a, b)
+        got = fn.resistance(a, b).resistance
+        assert got == pytest.approx(ref, rel=1e-9, abs=1e-12), (a, b, got, ref)
+
+
+def test_series_and_parallel_hand_answers():
+    """The classic series/parallel answers come out of the factorized solve."""
+    assert FactorizedNetwork(SERIES).resistance(0, 3).resistance == pytest.approx(6.0)
+    assert FactorizedNetwork(PARALLEL).resistance(0, 1).resistance == pytest.approx(1.2)
+
+
+def test_factorized_network_from_resistornetwork_uses_canonical():
+    """A pre-merge node key resolves through the network's equipotential merge."""
+    net = ResistorNetwork.from_edges(SERIES)
+    net.merge(3, 99)                       # node 3 and 99 are the same copper
+    fn = FactorizedNetwork(net)
+    ref = two_terminal_resistance(net.edge_list(), 0, net.canonical(3))
+    # Addressing the solve by node 3 or by the merged-in key 99 is the same.
+    assert fn.resistance(0, 3).resistance == pytest.approx(ref)
+    assert fn.resistance(0, 99).resistance == pytest.approx(ref)
+
+
+# ---------------------------------------------------------------------------
+# ARCH-007 Done-when: factor once, cheap pair solves
+# ---------------------------------------------------------------------------
+
+
+def test_batch_factors_graph_once_then_reuses():
+    """A batch of P pairs on one connected net factors ONCE and reuses it P-1 times."""
+    pairs = _all_node_pairs(BRIDGE)
+    fn = FactorizedNetwork(BRIDGE)
+    for a, b in pairs:
+        fn.resistance(a, b)
+    assert fn.factor_count == 1                     # one connected component
+    assert fn.solve_count == len(pairs)
+    assert fn.reuse_count == len(pairs) - 1         # every pair after the first
+
+
+def test_factor_count_counts_components_not_pairs():
+    """Two disjoint components factor once each; pairs within reuse."""
+    edges = [(0, 1, 1.0), (1, 2, 1.0), (10, 11, 1.0), (11, 12, 1.0)]
+    fn = FactorizedNetwork(edges)
+    fn.resistance(0, 2)      # builds component A
+    fn.resistance(0, 1)      # reuses component A
+    fn.resistance(10, 12)    # builds component B
+    fn.resistance(11, 12)    # reuses component B
+    assert fn.factor_count == 2
+    assert fn.solve_count == 4
+    assert fn.reuse_count == 2
+
+
+def test_build_factor_called_once_per_component(monkeypatch):
+    """The expensive factorization runs once per component regardless of pair count."""
+    fn = FactorizedNetwork(_grid(6))               # 36 nodes, dense
+    calls = {"n": 0}
+    original = fn._build_factor
+
+    def counting(sub, nodes):
+        calls["n"] += 1
+        return original(sub, nodes)
+
+    monkeypatch.setattr(fn, "_build_factor", counting)
+    pairs = _all_node_pairs(_grid(6))
+    for a, b in pairs:
+        fn.resistance(a, b)
+    assert calls["n"] == 1                          # one grid = one factorization
+    assert len(pairs) > 1
+
+
+# ---------------------------------------------------------------------------
+# Backend selection + cross-backend agreement
+# ---------------------------------------------------------------------------
+
+
+def test_small_network_uses_dense_backend():
+    fn = FactorizedNetwork(SERIES)                  # auto
+    assert fn.resistance(0, 3).backend == "dense"
+
+
+@pytest.mark.skipif(not HAVE_SCIPY, reason="SciPy not installed")
+def test_large_network_uses_scipy_backend():
+    edges = _grid(25)                               # 625 nodes > DENSE_NODE_LIMIT
+    assert len({u for u, _v, _r in edges} | {v for _u, v, _r in edges}) > DENSE_NODE_LIMIT
+    fn = FactorizedNetwork(edges)                   # auto -> scipy
+    res = fn.resistance((0, 0), (24, 24))
+    assert res.backend == "scipy"
+
+
+def test_dense_and_cg_backends_agree():
+    """Forcing dense and CG factor backends gives the same resistance."""
+    fd = FactorizedNetwork(LADDER, backend="dense")
+    fc = FactorizedNetwork(LADDER, backend="cg")
+    a, b = ("A", 0.0), ("B", 2.0)
+    assert fd.resistance(a, b).resistance == pytest.approx(
+        fc.resistance(a, b).resistance, rel=1e-7
+    )
+
+
+@pytest.mark.skipif(not HAVE_SCIPY, reason="SciPy not installed")
+def test_dense_and_scipy_backends_agree_on_grid():
+    edges = _grid(10)
+    fd = FactorizedNetwork(edges, backend="dense")
+    fs = FactorizedNetwork(edges, backend="scipy")
+    a, b = (0, 0), (9, 9)
+    assert fd.resistance(a, b).resistance == pytest.approx(
+        fs.resistance(a, b).resistance, rel=1e-9
+    )
+
+
+def test_cg_backend_has_no_factor_but_reuses_edges():
+    """CG has no reusable factorization; its component edge list is still cached."""
+    fn = FactorizedNetwork(SERIES, backend="cg")
+    r1 = fn.resistance(0, 3).resistance
+    r2 = fn.resistance(0, 2).resistance
+    assert r1 == pytest.approx(6.0)
+    assert r2 == pytest.approx(3.0)
+    assert fn.factor_count == 1            # one component cached
+    assert fn.reuse_count == 1
+
+
+def test_unknown_backend_rejected():
+    fn = FactorizedNetwork(SERIES, backend="bogus")
+    with pytest.raises(ValueError, match="unknown solver backend"):
+        fn.resistance(0, 3)
+
+
+# ---------------------------------------------------------------------------
+# Error parity with the per-pair solver
+# ---------------------------------------------------------------------------
+
+
+def test_same_node_rejected():
+    fn = FactorizedNetwork(SERIES)
+    with pytest.raises(ValueError, match="source and sink are the same node"):
+        fn.resistance(1, 1)
+
+
+def test_missing_endpoint_rejected():
+    fn = FactorizedNetwork(SERIES)
+    with pytest.raises(ValueError, match="endpoint not in graph"):
+        fn.resistance(0, 999)
+
+
+def test_disconnected_endpoints_rejected():
+    fn = FactorizedNetwork([(0, 1, 1.0), (2, 3, 1.0)])
+    with pytest.raises(ValueError, match="endpoints are not connected"):
+        fn.resistance(0, 3)
+
+
+def test_disconnected_after_building_other_component():
+    """Error parity holds even once the other component is already factored."""
+    fn = FactorizedNetwork([(0, 1, 1.0), (2, 3, 1.0)])
+    fn.resistance(0, 1)                      # factor component {0,1}
+    fn.resistance(2, 3)                      # factor component {2,3}
+    with pytest.raises(ValueError, match="endpoints are not connected"):
+        fn.resistance(0, 3)
+
+
+# ---------------------------------------------------------------------------
+# Factorization cache keyed by effective model
+# ---------------------------------------------------------------------------
+
+
+def test_effective_model_key_components():
+    ladder = select_model(has_pour=True, aspect=5.0)       # -> ladder
+    assert effective_model_key("NET1", ladder) == ("NET1", "ladder", None)
+    mesh = select_model(has_pour=True, aspect=1.2)         # -> mesh (too square)
+    assert effective_model_key("NET1", mesh, pitch=0.25) == ("NET1", "mesh", 0.25)
+
+
+def test_effective_model_key_distinguishes_override():
+    """An override changes the effective model, hence the cache key."""
+    auto = select_model(has_pour=True, aspect=5.0)                  # ladder
+    forced = select_model(has_pour=True, aspect=5.0, override="mesh")
+    assert effective_model_key("NET1", auto) != effective_model_key("NET1", forced)
+    assert effective_model_key("NET1", forced)[1] == "mesh"
+
+
+def test_effective_model_key_distinguishes_pitch_and_net():
+    mesh = select_model(has_pour=True, aspect=1.0)
+    assert effective_model_key("N", mesh, pitch=0.25) != \
+        effective_model_key("N", mesh, pitch=0.5)
+    assert effective_model_key("N1", mesh, pitch=0.25) != \
+        effective_model_key("N2", mesh, pitch=0.25)
+
+
+def test_cache_builds_once_per_key():
+    cache = FactorizationCache()
+    builds = {"n": 0}
+
+    def build():
+        builds["n"] += 1
+        return ResistorNetwork.from_edges(SERIES)
+
+    key = ("NET1", "ladder", None)
+    f1 = cache.factorized(key, build)
+    f2 = cache.factorized(key, build)
+    assert f1 is f2                      # same factorization object
+    assert builds["n"] == 1             # graph built only on the miss
+    assert cache.misses == 1 and cache.hits == 1
+    assert key in cache and len(cache) == 1
+
+
+def test_cache_separate_keys_build_separately():
+    cache = FactorizationCache()
+    cache.factorized(("A", "ladder", None), lambda: ResistorNetwork.from_edges(SERIES))
+    cache.factorized(("B", "mesh", 0.25), lambda: ResistorNetwork.from_edges(PARALLEL))
+    assert len(cache) == 2 and cache.misses == 2 and cache.hits == 0
+    cache.clear()
+    assert len(cache) == 0
+
+
+def test_cache_result_matches_direct_solve():
+    cache = FactorizationCache()
+    fn = cache.factorized(("NET", "ladder", None),
+                          lambda: ResistorNetwork.from_edges(SERIES))
+    assert fn.resistance(0, 3).resistance == pytest.approx(6.0)
