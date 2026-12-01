@@ -42,7 +42,7 @@ from pathminer.storage.bundle import (
     _safe_archive_path,
 )
 from pathminer.storage.project import init_project
-from pathminer.storage.runs import generate_run_id, write_manifest
+from pathminer.storage.runs import generate_run_id, load_manifest, write_manifest
 
 
 # ---------------------------------------------------------------------------
@@ -1591,3 +1591,271 @@ def test_regression_run_manifest_missing_package_version_rejected_by_verify(
 
     with pytest.raises(BundleError, match="package_version|provenance|application"):
         verify_bundle(tampered)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — round 5 (case-handling repair)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_round5_run_import_preserves_run_id_case(
+    layout, bundle_path, tmp_path: Path
+):
+    """import_bundle must install run artifacts at the EXACT original archive
+    path, preserving the uppercase 'T' separator in generated run IDs.
+
+    Defect (pre-repair): import_bundle lowercased the entire destination path,
+    turning '2026-12-01T07-07-58-abc12345' into '2026-12-01t07-07-58-abc12345'.
+    The on-disk directory name then differed from manifest['run_id'], causing
+    load_manifest to raise RunStorageError on the imported run.
+    """
+    rid = generate_run_id()
+    # generate_run_id always produces a run ID with an uppercase 'T' separator.
+    assert "T" in rid, f"generate_run_id() produced a run ID without uppercase T: {rid!r}"
+
+    write_manifest(layout, _succeeded_manifest(rid))
+    export_bundle(layout, bundle_path, run_ids=[rid], include_results=True,
+                  tool_version="0.14.0")
+
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # The run directory must be installed at the ORIGINAL path (uppercase T).
+    imported_run_dir = dest.root / "results" / rid
+    assert imported_run_dir.exists(), (
+        f"Run directory must be at original path (uppercase T); "
+        f"expected: {imported_run_dir}"
+    )
+
+    # load_manifest must succeed and return the exact run ID.
+    loaded = load_manifest(imported_run_dir)
+    assert loaded["run_id"] == rid, (
+        f"Imported run_id {loaded['run_id']!r} must equal original {rid!r}"
+    )
+
+
+def test_regression_round5_identical_reimport_preserves_run_id(
+    layout, bundle_path, tmp_path: Path
+):
+    """Reimporting an identical bundle must succeed and preserve the run ID case.
+
+    Defect (pre-repair): the first import lowercased the destination, so the
+    second import's immutability check compared against the wrong (lowercased)
+    path and failed even for identical content.
+    """
+    rid = generate_run_id()
+    write_manifest(layout, _cancelled_manifest(rid))
+    export_bundle(layout, bundle_path, run_ids=[rid], include_results=True)
+
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+
+    # First import.
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # Second import of the same bundle — must succeed (idempotent).
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    imported_run_dir = dest.root / "results" / rid
+    assert imported_run_dir.exists()
+    loaded = load_manifest(imported_run_dir)
+    assert loaded["run_id"] == rid
+
+
+def test_regression_round5_mixed_case_profile_survives_import(
+    layout, bundle_path, tmp_path: Path
+):
+    """import_bundle must install files at the archive's ORIGINAL case.
+
+    Defect (pre-repair): import_bundle lowercased every destination path, so
+    'profiles/MyProfile.json' was silently renamed to 'profiles/myprofile.json',
+    losing the user's chosen filename.
+    """
+    mixed_name = "MyProfile.json"
+    (layout.profiles_dir / mixed_name).write_text(
+        '{"schema_version": "1.0", "id": "MyProfile"}\n'
+    )
+
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    export_bundle(layout, bundle_path, tool_version="0.14.0")
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # Check the ACTUAL on-disk name (directory listing), not a case-folded path.
+    installed_names = {f.name for f in dest.profiles_dir.iterdir()}
+    assert mixed_name in installed_names, (
+        f"Profile must be installed at original case {mixed_name!r}; "
+        f"got: {sorted(installed_names)}"
+    )
+    # Lowercase alias must NOT exist as a separate entry.
+    assert mixed_name.lower() not in (installed_names - {mixed_name}), (
+        f"Lowercase alias {mixed_name.lower()!r} must not be a separate file"
+    )
+
+
+def test_regression_round5_alternate_case_existing_profile_rejected(
+    layout, bundle_path, tmp_path: Path
+):
+    """import_bundle must reject an archive entry whose lowercase form would
+    collide with an already-installed file, even under overwrite=True.
+
+    Defect (pre-repair): import_bundle installed everything to lowercase paths,
+    so 'profiles/Default.json' and 'profiles/default.json' both mapped to the
+    same lowercase destination with no collision detected.
+    """
+    lower_name = "default.json"
+    (layout.profiles_dir / lower_name).write_text(
+        '{"schema_version": "1.0", "id": "default"}\n'
+    )
+
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    export_bundle(layout, bundle_path, tool_version="0.14.0")
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # Confirm the lowercase profile is on disk.
+    assert (dest.profiles_dir / lower_name).exists()
+
+    # Build a second bundle with profiles/Default.json (uppercase D).
+    upper_profile = '{"schema_version": "1.0", "id": "Default"}\n'.encode()
+    upper_sha = hashlib.sha256(upper_profile).hexdigest()
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    old_key = f"profiles/{lower_name}"
+    new_key = "profiles/Default.json"
+    if old_key in all_data:
+        all_data[new_key] = upper_profile
+        del all_data[old_key]
+        for entry in bm_doc["entries"]:
+            if entry["path"] == old_key:
+                entry["path"] = new_key
+                entry["sha256"] = upper_sha
+                break
+
+    upper_bundle = tmp_path / f"upper{BUNDLE_EXTENSION}"
+    with zipfile.ZipFile(upper_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    # verify_bundle must pass (the second bundle has no internal duplicates).
+    verify_bundle(upper_bundle)
+
+    # import_bundle must reject because profiles/default.json already exists.
+    with pytest.raises(BundleError, match="alias|case|exist|collision"):
+        import_bundle(upper_bundle, dest, overwrite=True)
+
+
+def test_regression_round5_alternate_case_completed_run_path_rejected(
+    layout, bundle_path, tmp_path: Path
+):
+    """import_bundle must reject adding to a completed run directory even when
+    the archive entry uses an alternate-case prefix (e.g. 'RESULTS/' instead
+    of 'results/').
+
+    Defect (pre-repair): import_bundle lowercased paths before the immutability
+    check, so 'RESULTS/rid/manifest.json' could bypass the guard if the installed
+    manifest was at the lowercase path.  After the fix, dir_run_id is extracted
+    from the ORIGINAL archive path so the on-disk manifest is found correctly.
+    """
+    rid = generate_run_id()
+    write_manifest(layout, _cancelled_manifest(rid))
+
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    export_bundle(layout, bundle_path, run_ids=[rid], include_results=True)
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # Confirm run was installed at original path.
+    assert (dest.root / "results" / rid / "manifest.json").exists()
+
+    # Build a second bundle with RESULTS/<rid>/manifest.json (uppercase prefix).
+    valid_manifest = json.dumps(_cancelled_manifest(rid)).encode()
+    valid_sha = hashlib.sha256(valid_manifest).hexdigest()
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    lower_key = f"results/{rid}/manifest.json"
+    upper_key = f"RESULTS/{rid}/manifest.json"
+    if lower_key in all_data:
+        all_data[upper_key] = valid_manifest
+        del all_data[lower_key]
+        for entry in bm_doc["entries"]:
+            if entry["path"] == lower_key:
+                entry["path"] = upper_key
+                entry["sha256"] = valid_sha
+                break
+
+    upper_bundle = tmp_path / f"upper_prefix{BUNDLE_EXTENSION}"
+    with zipfile.ZipFile(upper_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    # verify_bundle must pass (the bundle content is valid, just alternate-case path).
+    verify_bundle(upper_bundle)
+
+    # import_bundle must reject because a completed run already exists at the
+    # canonical lowercase path; the alternate-case path would add or alias it.
+    with pytest.raises(BundleError, match="completed run|immutable|add|alias|case|exist"):
+        import_bundle(upper_bundle, dest, overwrite=True)
+
+
+def test_regression_round5_uppercase_json_extension_rejected(
+    tmp_path: Path, layout, bundle_path
+):
+    """verify_bundle must reject an archive entry with an uppercase extension
+    that bypasses JSON parsing (e.g. 'RESULTS/run/MANIFEST.JSON').
+
+    Defect (pre-repair): _verify_zip only parsed JSON for entries where
+    archive_path.endswith('.json') (lowercase comparison); 'MANIFEST.JSON'
+    was not parsed, not classified, and not schema-validated, so an empty {}
+    object in that entry passed verify_bundle entirely.
+    """
+    rid = generate_run_id()
+    write_manifest(layout, _cancelled_manifest(rid))
+    export_bundle(layout, bundle_path, include_results=True)
+
+    # Replace results/rid/manifest.json with RESULTS/rid/MANIFEST.JSON + {} content.
+    empty_manifest = json.dumps({}).encode()
+    empty_sha = hashlib.sha256(empty_manifest).hexdigest()
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    lower_key = f"results/{rid}/manifest.json"
+    upper_key = f"RESULTS/{rid}/MANIFEST.JSON"
+    if lower_key in all_data:
+        del all_data[lower_key]
+        all_data[upper_key] = empty_manifest
+        for entry in bm_doc["entries"]:
+            if entry["path"] == lower_key:
+                entry["path"] = upper_key
+                entry["sha256"] = empty_sha
+                break
+
+    bad_bundle = tmp_path / f"upper_ext{BUNDLE_EXTENSION}"
+    with zipfile.ZipFile(bad_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="run_manifest|schema|validation|JSON"):
+        verify_bundle(bad_bundle)

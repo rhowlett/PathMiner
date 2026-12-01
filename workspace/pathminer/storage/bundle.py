@@ -517,7 +517,9 @@ def _verify_zip(zf: zipfile.ZipFile, archive_name: str) -> Dict[str, Any]:
             continue  # don't validate JSON of a corrupted entry
 
         # JSON decodability + schema validation for recognised entries.
-        if archive_path.endswith(".json"):
+        # Round 5: use lower().endswith() so uppercase extensions (e.g. '.JSON')
+        # receive the same parsing and schema validation as lowercase '.json'.
+        if archive_path.lower().endswith(".json"):
             try:
                 doc = json.loads(data)
             except (json.JSONDecodeError, ValueError) as exc:
@@ -875,12 +877,15 @@ def import_bundle(
         archive_path = entry["path"]
         expected_sha256 = entry["sha256"]
 
-        # Round 4: use the lowercase canonical form for destination computation and
-        # all immutability / classification checks (portable identity policy).
-        canonical_ap = archive_path.lower()
+        # Round 5: preserve original archive_path as the destination so run IDs
+        # (which contain uppercase 'T') and user-controlled filenames (e.g.
+        # 'profiles/MyProfile.json') are installed exactly as named.  Use
+        # comparison_key (lowercase) only for classification and collision checks
+        # — never as the destination path.
+        comparison_key = archive_path.lower()
 
         # Destination containment check (symlink escape — Group 2 repair).
-        dest = target_layout.root / Path(canonical_ap)
+        dest = target_layout.root / Path(archive_path)
         try:
             if dest.exists():
                 dest_resolved = dest.resolve()
@@ -896,13 +901,57 @@ def import_bundle(
                 f"resolution: {archive_path!r} → {dest_resolved}"
             )
 
+        # Round 5: alternate-case collision check.
+        # On case-insensitive filesystems 'profiles/Default.json' and
+        # 'profiles/default.json' address the same inode; detect collisions
+        # before writing so the policy is universal regardless of host FS.
+        # Exception: if both paths resolve to the SAME physical file (which
+        # happens on case-insensitive hosts like macOS during idempotent
+        # reimport), it is not a collision — allow it to continue to the
+        # immutability check.
+        lower_dest = target_layout.root / Path(comparison_key)
+        if lower_dest != dest and lower_dest.exists():
+            # Detect whether the existing on-disk file has a DIFFERENT filename
+            # case than the archive entry.  On case-insensitive hosts (macOS),
+            # lower_dest.exists() is True for ANY case variant, so we cannot
+            # rely on exists()/samefile() alone.  Instead, use os.listdir() on
+            # the parent directory to retrieve the ACTUAL on-disk entry name and
+            # compare it with the archive entry's filename.
+            #
+            # Allowed: reimport where the on-disk name exactly matches the
+            # archive entry name (same case) — passes through to the immutability
+            # check below.
+            #
+            # Rejected: archive entry name differs in case from the on-disk name
+            # — would create a second, differently-cased file on case-sensitive
+            # filesystems.
+            _is_same_name = False
+            try:
+                archive_filename = Path(archive_path).name
+                # lower_dest.name == archive_filename.lower() by construction.
+                lower_name = lower_dest.name
+                for entry in os.listdir(lower_dest.parent):
+                    if entry.lower() == lower_name:
+                        _is_same_name = (entry == archive_filename)
+                        break
+            except OSError:
+                pass
+            if not _is_same_name:
+                raise BundleError(
+                    f"import path {archive_path!r} has an alternate-case alias that "
+                    f"already exists on disk; importing this entry would create a "
+                    f"filesystem collision on case-sensitive filesystems"
+                )
+
         # Whole-run immutability (round 2): ALL files in a completed run dir
         # are protected once results/<run-id>/manifest.json exists.
-        # Round 4: use canonical_ap (lowercase) so 'RESULTS/rid/file' is also
-        # protected when the lowercase run manifest exists on disk.
-        parts_ap = tuple(PurePosixPath(canonical_ap).parts)
+        # Round 5: use comparison_key for classification (parts_ap), but extract
+        # run_id_in_archive from the ORIGINAL archive_path so that run IDs with
+        # uppercase 'T' are looked up correctly on disk.
+        parts_ap = tuple(PurePosixPath(comparison_key).parts)
         if len(parts_ap) >= 2 and parts_ap[0] == "results":
-            run_id_in_archive = parts_ap[1]
+            orig_parts = tuple(PurePosixPath(archive_path).parts)
+            run_id_in_archive = orig_parts[1] if len(orig_parts) >= 2 else parts_ap[1]
             run_manifest_on_disk = (
                 target_layout.root / "results" / run_id_in_archive / "manifest.json"
             )
@@ -942,8 +991,9 @@ def import_bundle(
                 continue
 
             data = file_bytes[archive_path]
-            # Round 4: use canonical (lowercase) destination for portable installs.
-            dest = target_layout.root / Path(archive_path.lower())
+            # Round 5: install at the ORIGINAL archive path to preserve run ID
+            # case (uppercase 'T') and user-controlled filenames exactly.
+            dest = target_layout.root / Path(archive_path)
             dest.parent.mkdir(parents=True, exist_ok=True)
 
             prior: Optional[bytes] = dest.read_bytes() if dest.exists() else None
