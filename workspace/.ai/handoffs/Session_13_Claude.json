@@ -1,0 +1,99 @@
+{
+  "session": 13,
+  "ai": "Claude",
+  "model": "claude-opus-4-8",
+  "speed": "not-applicable",
+  "effort": "extra",
+  "status": "READY_FOR_REVIEW",
+  "base_commit": "26cef13dc54f7a343b0e0e261b8e91fc665bb4fb",
+  "final_commit": "a2c90ee75a99080abf37920d8a0d19e7b92feda1",
+  "branch": "ai/session-13-claude-headless-runner",
+  "patch_checksum": null,
+  "punch_items": [
+    {
+      "id": "ARCH-007",
+      "role": "closure owner",
+      "status": "verified",
+      "evidence": "FactorizedNetwork (pathminer/analysis/resistance.py) factors a resistor network ONCE per connected component (pure-Python LU for the dense regime, SciPy splu for the sparse regime, CG fallback otherwise) and back-solves each terminal pair from that single factorization. Done-when ('batch runtime scales primarily with graph construction plus inexpensive pair solves') demonstrated: on a 36-node net solving all 630 pairs, factor_count=1 and reuse_count=629; per-pair dispatcher solve 233.1 ms vs factorized reuse 18.6 ms (12.6x), max relative error 3.85e-15 vs the per-pair solve. tests/test_factorization_reuse.py (36 tests) asserts factor-once/reuse counts, build_factor-called-once-per-component (monkeypatched), and numeric parity with pathminer.core.solver.two_terminal_resistance across series/parallel/bridge/ladder/grid networks and dense/scipy/cg backends. Left at 'verified' rather than 'closed' pending coordinator integration (only the coordinator closes a punch item)."
+    },
+    {
+      "id": "PWR-002",
+      "role": "contributor (runner slice)",
+      "status": "implemented",
+      "evidence": "resistance_result()/make_resistance_analysis() (pathminer/analysis/resistance.py) carry the ModelChoice selection reason and every retained warning from pathminer.analysis.model_selection (Session 07 policy) into the canonical AnalysisResult the headless runner returns (assumptions=['model <m>: <reason>'], warnings=<retained caveats>), and lower confidence to LOW when the model carried a warning (escalated/questionable pour). tests/test_runner.py::test_model_warnings_surface_and_lower_confidence and ::test_resistance_run_succeeds_with_metadata verify the reason/warnings reach the result with units. This is the runner/metadata slice only; PWR-002 remains OPEN (closure owned by Session 21, and the GUI reason/override surface by Sessions 18-19). The automatic selection policy itself is unchanged and not re-implemented here."
+    }
+  ],
+  "files": {
+    "added": [
+      "pathminer/analysis/resistance.py",
+      "pathminer/analysis/runner.py",
+      "pathminer/analysis/jobs.py",
+      "tests/test_factorization_reuse.py",
+      "tests/test_runner.py",
+      "tests/test_jobs.py"
+    ],
+    "modified": [],
+    "removed": []
+  },
+  "apis_changed": [
+    "pathminer.analysis.resistance (new module): RESISTANCE_ANALYSIS_TYPE='resistance'; FactorizedNetwork(network_or_edges, backend='auto', dense_limit=DENSE_NODE_LIMIT, name='') with .resistance(source, sink)->TwoTerminalResult, .solve_pairs(pairs)->list[PairResistance], and factor_count/solve_count/reuse_count counters; FactorizationCache(backend, dense_limit) with .factorized(key, build)->FactorizedNetwork and hits/misses; effective_model_key(net_name, choice, pitch=None)->(net, model, pitch); PairResistance(pair, result, reused); resistance_result(scenario, run_id, choice, pairs, confidence=None, verdict=None, extra_warnings=())->AnalysisResult; make_resistance_analysis(build_network, pairs, choice, cache=None, cache_key=None, backend='auto', run_id=None, confidence=None)->work(scenario, progress)->AnalysisResult",
+    "pathminer.analysis.jobs (new module): JobCancelled(Exception); Cancellation() with cancel()/cancelled/raise_if_cancelled(); Progress(cancellation, sink) with update(fraction, message='') [checkpoints cancel, clamps fraction to [0,1]], raise_if_cancelled(), cancelled; Job(job_id, scenario, work, observer=None, cancellation=None) with .state, .cancellation, .cancel(), .run()->JobState; type aliases Work, ProgressObserver",
+    "pathminer.analysis.runner (new module): RunnerError(ValueError); AnalysisRunner() with register(analysis_type, analysis), unregister(analysis_type), registered(), analysis_for(analysis_type), create_job(scenario, job_id=None, observer=None, cancellation=None)->Job, run(scenario, ...)->JobState"
+  ],
+  "schemas_changed": [],
+  "compatibility_consequences": [
+    "Additive only: three new analysis modules and three new test files. No existing public API, schema, default, unit, tolerance, or numerical behavior changed. v0.13 legacy selftest still 118/118; pre-existing full suite unchanged (973) plus 57 new.",
+    "FactorizedNetwork deliberately reuses pathminer.core.solver._prepare (a leading-underscore helper) to inherit the exact component restriction, validation, and sorted(component, key=str) node ordering of the per-pair solver, so a bad pair raises the same named ValueError and the dense factorization grounds the same reference node. No core files were modified (out of scope)."
+  ],
+  "tests": [
+    {
+      "command": "python3 -m pytest -q tests/test_runner.py tests/test_factorization_reuse.py tests/test_jobs.py",
+      "exit_code": 0,
+      "result": "57 passed (test_factorization_reuse.py 36, test_jobs.py 21, test_runner.py 17; 2 scipy-only tests run because scipy is installed)",
+      "runtime_seconds": 0.4
+    },
+    {
+      "command": "python3 -m pytest -q",
+      "exit_code": 0,
+      "result": "1030 passed, 1 warning (pre-existing zipfile duplicate-name UserWarning in tests/test_bundle.py, unrelated); baseline before this session 973; +57; 0 regressions",
+      "runtime_seconds": 12.9
+    },
+    {
+      "command": "python3 tools/pcb_trace_resistance.py --selftest",
+      "exit_code": 0,
+      "result": "118/118 checks passed (v0.13 numerical behavior preserved)",
+      "runtime_seconds": null
+    }
+  ],
+  "decisions": [
+    "Factorization is per connected component, discovered lazily on first touch via pathminer.core.solver._prepare, so numeric behavior and error parity exactly match the per-pair solver (same validation, same sorted(component, key=str) ordering, same named ValueErrors). Effective resistance is ground-independent, so grounding the component's sorted-first node and reading R(a,b)=x_a-x_b from one factorization returns the per-pair solve's answer to solver precision (max relative error 3.85e-15 measured).",
+    "Dense factorization is a pure-Python LU with partial pivoting (factor once O(n^3), back-solve each pair O(n^2)) so the ADR-003 pure-Python path keeps full factorization reuse without NumPy. It raises the same 'singular network matrix' message as core.solver.solve_dense. The sparse regime uses scipy.sparse.linalg.splu when available; CG has no reusable factorization so its component edge list is cached and each pair re-solves (documented fallback).",
+    "The runner is a GENERIC headless service over work(scenario, progress)->AnalysisResult rather than a hard-wired board->result pipeline; the board/report wiring belongs to Sessions 14/18/20. This keeps Session 13 to orchestration + reuse mechanics within its owned scope.",
+    "The models.job.JobState contract (Session 09) is the pure state value; jobs.py is the execution layer the contract's docstring names ('Execution and scheduling belong to the analysis/CLI layers'). Job advances by producing NEW JobState snapshots (never mutating), honoring ALLOWED_TRANSITIONS via JobState.advance.",
+    "Cancellation is cooperative and thread-safe (threading.Event). A cancel requested before start yields CANCELLED without running the work; a cancel observed at any point before the result is committed wins over a success, so cancellation is reliable even for work without explicit checkpoints.",
+    "resistance_result defaults the verdict to PASS, meaning 'computed without error' — a resistance-only analysis has no power/voltage failure concept in v0.13 (those verdicts arrive in the later power sessions); the verdict is overridable. Confidence defaults to MEDIUM, dropping to LOW when the model selection carried any warning.",
+    "Job IDs and the default resistance run_id are volatile metadata (uuid4-based) and are kept out of golden content; callers pass fixed IDs for deterministic output (test_run_is_deterministic_with_fixed_run_id shows two runs produce equal AnalysisResults)."
+  ],
+  "assumptions": [
+    "pathminer.core.solver._prepare remains the per-pair solver's validation/ordering helper; reusing it keeps factorization reuse numerically aligned with the dispatcher. If a future session makes _prepare public or adds an explicit factor/solve API to core.solver, FactorizedNetwork should switch to it (see dependent-session impact).",
+    "SciPy/NumPy stay optional accelerators (ADR-003). Tests gate the two scipy-only cases on HAVE_SCIPY; this environment has scipy, so both ran.",
+    "A builder's network maps terminal names to node keys via ResistorNetwork.terminals; make_resistance_analysis resolves PairRef endpoints through that map (an unmapped name is used as a node key directly)."
+  ],
+  "deviations": [
+    "ARCH-007 left at punch status 'verified' (Done-when demonstrated by tests + benchmark) rather than 'closed'; only the coordinator closes a punch item at integration.",
+    "No documents/change_log.md or user/developer docs were edited: those paths are outside this session's owned write scope (the Required-work item permits them 'only when allowed by this session')."
+  ],
+  "known_issues": [
+    "CG backend (large network with no SciPy) reuses only the component edge list, not a factorization — each pair re-runs the iterative solve. This is the ADR-003 always-available fallback and is documented on FactorizedNetwork; the dense and SciPy paths carry the ARCH-007 win. Not reachable in this environment (scipy present).",
+    "FactorizedNetwork.resistance reports node_count/edge_count for the factored component (what was actually solved), which differs from ResistorNetwork.two_terminal's whole-graph count only when a net has disconnected islands; the tested connected graphs match.",
+    "The pre-existing UserWarning from tests/test_bundle.py (zipfile duplicate entry, deliberate) is unrelated to this session."
+  ],
+  "dependent_session_impact": [
+    "Session 15 (CLI, exit codes, CI examples): AnalysisRunner.run(scenario)->JobState is the CLI's headless entry point; map JobStatus.{SUCCEEDED,FAILED,CANCELLED} to exit codes. make_resistance_analysis builds the registered resistance analysis function; the result carries metrics in ohms, a SolverReport, and the model-selection reason.",
+    "Session 18 (Analysis configuration and path unification): build the real build_network callable from BoardSource + builders + the resolved OperatingOverride/zone model, pass effective_model_key(net, choice, pitch) as the FactorizationCache key, and register the analysis on AnalysisRunner. The cache gives per-(net, model, pitch) factorization reuse across a what-if sweep.",
+    "Session 21 (Resistance v1 integration / PWR-002 closure): the selection reason/warnings now flow into AnalysisResult; wire the GUI reason/override surface and close PWR-002. Verdict semantics for resistance (currently PASS='computed') may be revisited when power verdicts arrive.",
+    "core.solver owning session (Session 04 lineage): consider promoting _prepare to a public API or adding a factor/back-solve interface to pathminer.core.solver so the analysis layer need not import a leading-underscore helper; FactorizedNetwork would adopt it without behavior change.",
+    "No breaking changes to any existing API or schema."
+  ],
+  "recommended_next_action": "Coordinator integration review. 6 added files (resistance.py, runner.py, jobs.py and their tests), 1030 passing tests (baseline 973, +57, 0 regressions), legacy selftest 118/118, ARCH-007 Done-when demonstrated (12.6x batch speedup, factor-once, 3.85e-15 parity). Optional: paired-model read-only review of the factorization math and cancellation semantics."
+}
