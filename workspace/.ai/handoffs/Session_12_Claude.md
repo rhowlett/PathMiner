@@ -6,7 +6,7 @@
 **Effort:** high
 **Branch:** `ai/session-12-claude-runs-bundles`
 **Base commit:** `fc71f7129f8b0dc49b2c2fc0e94f0e183f62bc30`
-**Final commit:** `3626edfcb26f72bafcf6fa5b0f139197848270f1`
+**Final commit:** `ee6a2beb2d3b0776d09ff74dbb365e2e86cac01b`
 **Status:** READY_FOR_REVIEW
 
 ---
@@ -23,7 +23,7 @@
 
 | ID | Role | Status | Evidence |
 |----|------|--------|----------|
-| DATA-010 | Closure owner | implemented | `export_bundle`/`verify_bundle`/`import_bundle` implemented; 71 tests in `tests/test_bundle.py` all pass (67 through round-3 + 4 round-4 regression); round-trip test exports a populated layout and reproduces files byte-for-byte on import; path-traversal test confirms `BundleError` for `..` entries. Full Done-when ("reproduces the recorded run on another machine") depends on the headless runner (Session 13) for live execution; infrastructure complete. |
+| DATA-010 | Closure owner | implemented | `export_bundle`/`verify_bundle`/`import_bundle` implemented; 77 tests in `tests/test_bundle.py` all pass (71 through round-4 + 6 round-5 regression); round-trip test exports a populated layout and reproduces files byte-for-byte on import; path-traversal test confirms `BundleError` for `..` entries. Full Done-when ("reproduces the recorded run on another machine") depends on the headless runner (Session 13) for live execution; infrastructure complete. |
 | DATA-011 | Closure owner | implemented | `generate_run_id`, `hash_file`, `hash_bytes`, `write_manifest`, `load_manifest`, `list_run_ids` implemented; 58 tests in `tests/test_run_manifest.py` all pass (54 through round-3 + 4 round-4 regression); immutability test confirms `ConflictError` on second write; schema validation tested for valid and invalid `status` values. Full Done-when ("a report can identify exactly which run produced it") depends on the report consumer (Session 20); infrastructure complete. |
 
 **Status note:** `implemented` rather than `verified` because the Done-when clauses for both items require components from later sessions:
@@ -31,6 +31,30 @@
 - DATA-011: "a report can identify exactly which run produced it" — requires the report consumer (Session 20) to demonstrate round-trip identity.
 
 The storage layer itself is complete and fully tested.
+
+---
+
+## Repair Round 5 (Coordinator Re-Review)
+
+Two case-handling defects introduced or exposed by round 4. Regression tests added before each fix.
+
+### Defect 1 — import_bundle lowercased destination paths
+
+**Root cause:** Round 4 installed every archive entry to `archive_path.lower()` destinations so that run IDs with uppercase `T` separators (e.g. `2026-12-01T07-07-58-abc12345`) were installed as `2026-12-01t07-07-58-abc12345`, causing `load_manifest` to fail on round-trip because the on-disk directory name differed from `manifest["run_id"]`.
+
+**Fix:** Use original `archive_path` for the installation destination. Use `comparison_key = archive_path.lower()` only for classification and collision detection (never as the destination path). Extract `run_id_in_archive` from the original `archive_path` parts, not the lowercased parts.
+
+### Defect 2 — endswith(".json") missed uppercase extensions
+
+**Root cause:** `_verify_zip` only parsed JSON for entries where `archive_path.endswith(".json")` (lowercase), so `RESULTS/run/MANIFEST.JSON` bypassed JSON parsing, schema classification, and schema validation. An entry containing `{}` passed `verify_bundle` without error.
+
+**Fix:** Use `archive_path.lower().endswith(".json")` so all case variants of `.json` extensions receive identical parsing and schema validation.
+
+### Alternate-case collision detection (new, round 5)
+
+Added pre-flight check in `import_bundle` using `os.listdir()` on the parent directory to get the ACTUAL on-disk filename. If the existing on-disk filename differs in case from the archive entry filename, the import is rejected. `os.listdir()` is used rather than `Path.exists()`/`samefile()` because on macOS (case-insensitive FS) both return True for any case variant of an existing file, making them unable to distinguish a reimport of the same file from a genuine case collision.
+
+**Regression tests:** `test_regression_round5_run_import_preserves_run_id_case`, `test_regression_round5_identical_reimport_preserves_run_id`, `test_regression_round5_mixed_case_profile_survives_import`, `test_regression_round5_alternate_case_existing_profile_rejected`, `test_regression_round5_alternate_case_completed_run_path_rejected`, `test_regression_round5_uppercase_json_extension_rejected`
 
 ---
 
@@ -205,9 +229,9 @@ Five defect groups were repaired. Regression tests added for each.
 **Added:**
 
 - `pathminer/storage/runs.py` — DATA-011 implementation (v0.5 — repair round 4)
-- `pathminer/storage/bundle.py` — DATA-010 implementation (v0.5 — repair round 4)
+- `pathminer/storage/bundle.py` — DATA-010 implementation (v0.6 — repair round 5)
 - `tests/test_run_manifest.py` — 58 tests (54 through round-3 + 4 round-4 regression)
-- `tests/test_bundle.py` — 71 tests (67 through round-3 + 4 round-4 regression)
+- `tests/test_bundle.py` — 77 tests (71 through round-4 + 6 round-5 regression)
 
 **Modified:**
 
@@ -231,8 +255,8 @@ Five defect groups were repaired. Regression tests added for each.
 **Public APIs (`pathminer.storage.bundle`):**
 - `BundleError`, `BUNDLE_MANIFEST_NAME`, `BUNDLE_EXTENSION`
 - `export_bundle(layout, out_path, *, run_ids, include_results, include_reports, tool_version)` — no duplicate paths; all run-dir files collected
-- `verify_bundle(bundle_path) -> Dict` — now validates bundle_manifest shape/version, enclosed JSON, registered schemas; round 3: full application rules via `_validate_run_manifest`, all app-path fields in project.json, input-hash dependency check, backslash/drive-relative path rejection; round 4: case-insensitive duplicate detection, `_classify_archive_path` lowercase normalisation, `_canonicalize_input_ref` for input-hash dependency check
-- `import_bundle(bundle_path, target_layout, *, overwrite=False) -> Dict` — single-open, staged atomic writes, immutable manifest guard, symlink containment; round 4: installs to lowercase destination paths
+- `verify_bundle(bundle_path) -> Dict` — now validates bundle_manifest shape/version, enclosed JSON, registered schemas; round 3: full application rules via `_validate_run_manifest`, all app-path fields in project.json, input-hash dependency check, backslash/drive-relative path rejection; round 4: case-insensitive duplicate detection, `_classify_archive_path` lowercase normalisation, `_canonicalize_input_ref` for input-hash dependency check; round 5: `lower().endswith(".json")` so uppercase extensions (e.g. `.JSON`) receive schema validation
+- `import_bundle(bundle_path, target_layout, *, overwrite=False) -> Dict` — single-open, staged atomic writes, immutable manifest guard, symlink containment; round 5: destination is original `archive_path` (preserves run ID case); `comparison_key = archive_path.lower()` for classification only; alternate-case collision detection via `os.listdir()` on the existing file's parent
 
 **Schemas changed:**
 - `schema/run_manifest.schema.json` — added `settings` object property (Group 4 repair). Round 4: no schema changes — `package_version` and `solver_version` were already in the schema; only the Python validation code was tightened to require them for `succeeded` runs.
@@ -243,11 +267,11 @@ Five defect groups were repaired. Regression tests added for each.
 
 | Command | Exit code | Result | Runtime |
 |---------|-----------|--------|---------|
-| `python3.12 -m pytest -q tests/test_run_manifest.py tests/test_bundle.py` | 0 | 129 passed, 1 warning in 2.69s (58 test_run_manifest.py + 71 test_bundle.py) | 2.69s |
-| `python3.12 -m pytest` | 0 | 961 passed, 1 warning in 17.96s | 17.96s |
+| `python3.12 -m pytest -q tests/test_run_manifest.py tests/test_bundle.py` | 0 | 135 passed, 1 warning in 1.84s (58 test_run_manifest.py + 77 test_bundle.py) | 1.84s |
+| `python3.12 -m pytest` | 0 | 967 passed, 1 warning in 25.18s | 25.18s |
 | `python3.12 tools/pcb_trace_resistance.py --selftest` | 0 | 118/118 checks passed | — |
 
-**Baseline (pre-change):** 896 tests passed. **Post round 1:** 923 passed (+27 regression tests). **Post round 2:** 942 passed (+19 more). **Post round 3:** 953 passed (+11 more). **Post round 4:** 961 passed (+8 more, 0 regressions).
+**Baseline (pre-change):** 896 tests passed. **Post round 1:** 923 passed (+27 regression tests). **Post round 2:** 942 passed (+19 more). **Post round 3:** 953 passed (+11 more). **Post round 4:** 961 passed (+8 more). **Post round 5:** 967 passed (+6 more, 0 regressions).
 
 **Warning:** `zipfile: UserWarning: Duplicate name: 'project.json'` — raised by Python's zipfile module when the regression test deliberately writes a duplicate entry to validate detection. Expected; not a product warning.
 
@@ -295,4 +319,4 @@ None introduced by this session. The pre-existing excluded tests are not present
 
 ## Recommended Next Action
 
-Coordinator integration review. 4 changed files (runs.py, bundle.py, both test files), 961 clean passing tests, 0 regressions, legacy selftest 118/118.
+Coordinator integration review. 4 changed files (runs.py, bundle.py, both test files), 967 clean passing tests, 0 regressions, legacy selftest 118/118.
