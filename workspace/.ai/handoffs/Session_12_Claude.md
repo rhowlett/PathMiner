@@ -1,12 +1,12 @@
 # Session 12 Handoff — Immutable Runs and Portable Analysis Bundles
 
-**Session:** 12  
-**AI:** Claude  
-**Model:** claude-sonnet-4-6  
-**Effort:** high  
-**Branch:** `ai/session-12-claude-runs-bundles`  
-**Base commit:** `fc71f7129f8b0dc49b2c2fc0e94f0e183f62bc30`  
-**Final commit:** `1aa27a660d4da9b32a505fbddacd67e7434c1cd8`  
+**Session:** 12
+**AI:** Claude
+**Model:** claude-sonnet-4-6
+**Effort:** high
+**Branch:** `ai/session-12-claude-runs-bundles`
+**Base commit:** `fc71f7129f8b0dc49b2c2fc0e94f0e183f62bc30`
+**Final commit:** `1aa27a660d4da9b32a505fbddacd67e7434c1cd8`
 **Status:** READY_FOR_REVIEW
 
 ---
@@ -42,7 +42,7 @@
 - `tests/test_run_manifest.py` — 27 tests for runs.py
 - `tests/test_bundle.py` — 37 tests for bundle.py
 
-**Modified:** none  
+**Modified:** none
 **Removed:** none
 
 ---
