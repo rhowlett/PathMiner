@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import zipfile
 from pathlib import Path
 from typing import Dict
@@ -1859,3 +1860,382 @@ def test_regression_round5_uppercase_json_extension_rejected(
 
     with pytest.raises(BundleError, match="run_manifest|schema|validation|JSON"):
         verify_bundle(bad_bundle)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — Round 6 (symmetric alternate-case collision detection)
+# ---------------------------------------------------------------------------
+
+
+def _make_alternate_case_bundle(
+    source_bundle: Path,
+    dest_bundle: Path,
+    rename_map: dict,
+) -> None:
+    """Copy *source_bundle* to *dest_bundle*, renaming archive entries per
+    *rename_map* (old_key → new_key) and updating bundle_manifest.json."""
+    with zipfile.ZipFile(source_bundle, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    for old_key, new_key in rename_map.items():
+        if old_key in all_data:
+            data = all_data.pop(old_key)
+            all_data[new_key] = data
+            new_sha = hashlib.sha256(data).hexdigest()
+            for entry in bm_doc["entries"]:
+                if entry["path"] == old_key:
+                    entry["path"] = new_key
+                    entry["sha256"] = new_sha
+                    break
+
+    with zipfile.ZipFile(dest_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+
+def test_regression_round6_incoming_mixed_case_existing_lowercase_rejected(
+    layout, bundle_path, tmp_path: Path
+):
+    """import_bundle must reject an archive entry whose path uses mixed case when
+    an equivalent lowercase entry already exists on disk.
+
+    Defect (pre-repair): the check only fired when lower_dest != dest, so an
+    incoming name like 'Default.json' (mixed case) was caught, but the check
+    was absent for the reverse direction (covered by round-5 tests).  Round-6
+    makes the check symmetric via component-by-component os.listdir() walk.
+    This test specifically verifies the incoming-mixed / existing-lowercase
+    direction and asserts that the destination is unchanged after rejection.
+    """
+    lower_name = "default.json"
+    lower_content = '{"schema_version": "1.0", "id": "default"}\n'
+    (layout.profiles_dir / lower_name).write_text(lower_content)
+
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    export_bundle(layout, bundle_path, tool_version="0.14.0")
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # Confirm lowercase profile is on disk.
+    assert (dest.profiles_dir / lower_name).exists()
+    before_text = (dest.profiles_dir / lower_name).read_text()
+
+    # Build bundle with profiles/Default.json (mixed-case incoming).
+    upper_profile = '{"schema_version": "1.0", "id": "Default"}\n'.encode()
+    upper_sha = hashlib.sha256(upper_profile).hexdigest()
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    old_key = f"profiles/{lower_name}"
+    new_key = "profiles/Default.json"
+    if old_key in all_data:
+        all_data[new_key] = upper_profile
+        del all_data[old_key]
+        for entry in bm_doc["entries"]:
+            if entry["path"] == old_key:
+                entry["path"] = new_key
+                entry["sha256"] = upper_sha
+                break
+
+    upper_bundle = tmp_path / f"upper{BUNDLE_EXTENSION}"
+    with zipfile.ZipFile(upper_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="alias|case|exist|collision"):
+        import_bundle(upper_bundle, dest, overwrite=True)
+
+    # Destination unchanged: lowercase file still present, no mixed-case file.
+    assert (dest.profiles_dir / lower_name).read_text() == before_text
+    assert not (dest.profiles_dir / "Default.json").exists() or (
+        dest.profiles_dir / "Default.json"
+    ).samefile(dest.profiles_dir / lower_name)
+
+
+def test_regression_round6_incoming_lowercase_existing_mixed_case_rejected(
+    layout, bundle_path, tmp_path: Path
+):
+    """import_bundle must reject an archive entry whose path is all-lowercase
+    when an equivalent mixed-case entry already exists on disk.
+
+    Defect (pre-repair): the check used 'lower_dest != dest'; when the
+    incoming path was already all-lowercase, lower_dest == dest and the check
+    never fired, allowing a second file with the case-swapped name on
+    case-sensitive filesystems.
+    """
+    mixed_name = "MyProfile.json"
+    mixed_content = '{"schema_version": "1.0", "id": "MyProfile"}\n'
+    (layout.profiles_dir / mixed_name).write_text(mixed_content)
+
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    export_bundle(layout, bundle_path, tool_version="0.14.0")
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    assert (dest.profiles_dir / mixed_name).exists()
+    before_text = (dest.profiles_dir / mixed_name).read_text()
+
+    # Build bundle with profiles/myprofile.json (all-lowercase incoming).
+    lower_profile = '{"schema_version": "1.0", "id": "myprofile"}\n'.encode()
+    lower_sha = hashlib.sha256(lower_profile).hexdigest()
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    old_key = f"profiles/{mixed_name}"
+    new_key = "profiles/myprofile.json"
+    if old_key in all_data:
+        all_data[new_key] = lower_profile
+        del all_data[old_key]
+        for entry in bm_doc["entries"]:
+            if entry["path"] == old_key:
+                entry["path"] = new_key
+                entry["sha256"] = lower_sha
+                break
+
+    lower_bundle = tmp_path / f"lower{BUNDLE_EXTENSION}"
+    with zipfile.ZipFile(lower_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="alias|case|exist|collision"):
+        import_bundle(lower_bundle, dest, overwrite=True)
+
+    # Destination unchanged: mixed-case file still present, no lowercase file.
+    assert (dest.profiles_dir / mixed_name).read_text() == before_text
+    assert not (dest.profiles_dir / "myprofile.json").exists() or (
+        dest.profiles_dir / "myprofile.json"
+    ).samefile(dest.profiles_dir / mixed_name)
+
+
+def test_regression_round6_incoming_alt_mixed_case_existing_mixed_case_rejected(
+    layout, bundle_path, tmp_path: Path
+):
+    """import_bundle must reject an archive entry that uses a differently-cased
+    spelling of an existing mixed-case file (neither all-lowercase nor matching).
+
+    Defect (pre-repair): the check only fired when lower_dest != dest; when
+    both spellings were mixed-case with the same lowercase, the check's
+    lower_dest.exists() test was unreliable on macOS and absent on Linux.
+    """
+    mixed_name = "MyProfile.json"
+    mixed_content = '{"schema_version": "1.0", "id": "MyProfile"}\n'
+    (layout.profiles_dir / mixed_name).write_text(mixed_content)
+
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    export_bundle(layout, bundle_path, tool_version="0.14.0")
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    assert (dest.profiles_dir / mixed_name).exists()
+    before_text = (dest.profiles_dir / mixed_name).read_text()
+
+    # Build bundle with profiles/myProfile.json (different mixed-case spelling).
+    alt_profile = '{"schema_version": "1.0", "id": "myProfile"}\n'.encode()
+    alt_sha = hashlib.sha256(alt_profile).hexdigest()
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    old_key = f"profiles/{mixed_name}"
+    new_key = "profiles/myProfile.json"
+    if old_key in all_data:
+        all_data[new_key] = alt_profile
+        del all_data[old_key]
+        for entry in bm_doc["entries"]:
+            if entry["path"] == old_key:
+                entry["path"] = new_key
+                entry["sha256"] = alt_sha
+                break
+
+    alt_bundle = tmp_path / f"alt_mixed{BUNDLE_EXTENSION}"
+    with zipfile.ZipFile(alt_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="alias|case|exist|collision"):
+        import_bundle(alt_bundle, dest, overwrite=True)
+
+    assert (dest.profiles_dir / mixed_name).read_text() == before_text
+    assert not (dest.profiles_dir / "myProfile.json").exists() or (
+        dest.profiles_dir / "myProfile.json"
+    ).samefile(dest.profiles_dir / mixed_name)
+
+
+def test_regression_round6_parent_directory_alias_rejected(
+    layout, bundle_path, tmp_path: Path
+):
+    """import_bundle must reject an archive entry when the PARENT directory
+    component collides case-insensitively with an existing directory.
+
+    Defect (pre-repair): the check only inspected the final filename via
+    os.listdir(lower_dest.parent); if the parent directories themselves
+    had alternate-case spellings, the collision was missed entirely.
+    E.g. 'Profiles/NewProfile.json' succeeds when 'profiles/' already exists.
+    """
+    # Install a valid bundle so the destination has the standard layout
+    # including the 'profiles/' directory.
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    export_bundle(layout, bundle_path, tool_version="0.14.0")
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    assert dest.profiles_dir.exists()
+
+    # Build bundle with Profiles/NewProfile.json (uppercase P in parent dir).
+    # Always add this entry unconditionally so the test does not depend on the
+    # base layout containing a profiles/ entry to rename.
+    new_profile = '{"schema_version": "1.0", "id": "NewProfile"}\n'.encode()
+    new_sha = hashlib.sha256(new_profile).hexdigest()
+    new_key = "Profiles/NewProfile.json"
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    # Add the uppercase-parent entry (do not rename — keep other entries intact
+    # so required entries remain and verify_bundle passes).
+    all_data[new_key] = new_profile
+    bm_doc["entries"].append({"path": new_key, "sha256": new_sha})
+
+    parent_alias_bundle = tmp_path / f"parent_alias{BUNDLE_EXTENSION}"
+    with zipfile.ZipFile(
+        parent_alias_bundle, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    # verify_bundle must pass — the bundle content is valid; the collision is
+    # only detectable against the existing on-disk layout, not within the archive.
+    verify_bundle(parent_alias_bundle)
+
+    with pytest.raises(BundleError, match="alias|case|exist|collision"):
+        import_bundle(parent_alias_bundle, dest, overwrite=True)
+
+    # Destination unchanged: use os.listdir() to get ACTUAL on-disk entry names
+    # (Path.exists() / samefile() would give false positives on case-insensitive
+    # macOS since they find 'profiles/' via case-insensitive lookup for 'Profiles/').
+    root_entries = set(os.listdir(dest.root))
+    assert "Profiles" not in root_entries, (
+        f"'Profiles/' directory should not have been created; "
+        f"found on-disk entries: {sorted(root_entries)}"
+    )
+
+
+def test_regression_round6_run_id_lowercase_alias_rejected(
+    layout, bundle_path, tmp_path: Path
+):
+    """import_bundle must reject an archive entry under a lowercase-t run ID
+    when the same run already exists on disk under an uppercase-T ID.
+
+    Defect (pre-repair): the check used 'lower_dest != dest'; when the
+    incoming archive_path was all-lowercase (e.g. 'results/2026-12-01t07.../
+    manifest.json'), lower_dest == dest and the check never fired.  On a
+    case-sensitive filesystem this created a second, portably-colliding
+    run directory.
+    """
+    rid = generate_run_id()  # e.g. '2026-12-01T07-07-58-abc12345'
+    assert "T" in rid, "generate_run_id must produce an uppercase-T separator"
+    write_manifest(layout, _cancelled_manifest(rid))
+
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    export_bundle(layout, bundle_path, run_ids=[rid], include_results=True)
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    assert (dest.root / "results" / rid / "manifest.json").exists()
+
+    # Build a bundle with results/<lowercase-rid>/manifest.json.
+    # The manifest run_id must also be the lowercase form so it passes
+    # _verify_zip's identity check (_validate_run_id accepts lowercase t).
+    lower_rid = rid.replace("T", "t", 1)
+    lower_manifest = dict(_cancelled_manifest(rid))
+    lower_manifest["run_id"] = lower_rid
+    lower_manifest_bytes = json.dumps(lower_manifest).encode()
+    lower_sha = hashlib.sha256(lower_manifest_bytes).hexdigest()
+
+    orig_key = f"results/{rid}/manifest.json"
+    lower_key = f"results/{lower_rid}/manifest.json"
+
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    if orig_key in all_data:
+        del all_data[orig_key]
+        all_data[lower_key] = lower_manifest_bytes
+        for entry in bm_doc["entries"]:
+            if entry["path"] == orig_key:
+                entry["path"] = lower_key
+                entry["sha256"] = lower_sha
+                break
+
+    lower_bundle = tmp_path / f"lower_rid{BUNDLE_EXTENSION}"
+    with zipfile.ZipFile(lower_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="alias|case|exist|collision"):
+        import_bundle(lower_bundle, dest, overwrite=True)
+
+    # Destination unchanged: only the uppercase-T run directory exists.
+    # Use os.listdir() to get ACTUAL on-disk entry names rather than
+    # Path.exists(), which returns True for alternate-case queries on macOS.
+    assert (dest.root / "results" / rid / "manifest.json").exists()
+    actual_run_dirs = set(os.listdir(dest.root / "results"))
+    assert lower_rid not in actual_run_dirs, (
+        f"lowercase run dir {lower_rid!r} should not exist; "
+        f"found on-disk: {sorted(actual_run_dirs)}"
+    )
+
+
+def test_regression_round6_exact_case_reimport_mixed_case_profile_succeeds(
+    layout, bundle_path, tmp_path: Path
+):
+    """Reimporting a bundle whose mixed-case profile filename exactly matches
+    the already-installed filename must succeed (idempotent reimport).
+
+    Verifies that the collision check is not over-eager: an exact-case match
+    at every component is not a collision.
+    """
+    mixed_name = "MyProfile.json"
+    (layout.profiles_dir / mixed_name).write_text(
+        '{"schema_version": "1.0", "id": "MyProfile"}\n'
+    )
+
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    export_bundle(layout, bundle_path, tool_version="0.14.0")
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # Second import of the SAME bundle — must not raise BundleError.
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # Mixed-case profile is still present with the correct name.
+    profiles = list(dest.profiles_dir.iterdir())
+    names = [p.name for p in profiles]
+    assert mixed_name in names, f"expected {mixed_name!r} in {names}"

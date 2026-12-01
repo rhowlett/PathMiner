@@ -352,6 +352,52 @@ def _collect_dir(source_dir: Path, archive_prefix: str) -> List[Tuple[Path, str]
 # ---------------------------------------------------------------------------
 
 
+def _check_alternate_case_collision(archive_path: str, target_root: Path) -> None:
+    """Raise ``BundleError`` when any component of *archive_path* has an
+    alternate-case spelling of an existing entry under *target_root*.
+
+    Walks each POSIX path component from *target_root* downwards, using
+    ``os.listdir()`` at each level to retrieve the ACTUAL on-disk entry names.
+    If a directory entry matches the incoming component case-insensitively but
+    not exactly, the import is rejected before any file is written.
+
+    Stops early (no error) when a component has no existing counterpart — a
+    brand-new file or sub-directory introduces no alias ambiguity.
+
+    This works symmetrically regardless of the host filesystem:
+    - Case-sensitive (Linux): ``exists()`` is useless for detecting aliases;
+      only ``os.listdir()`` surfaces the differently-cased sibling.
+    - Case-insensitive (macOS): ``exists()`` / ``samefile()`` conflate
+      reimports with collisions; ``os.listdir()`` returns the ACTUAL stored
+      name so the two cases are distinguishable.
+
+    Does not depend on ``lower_dest.exists()`` or ``lower_dest != dest``.
+    """
+    parts = PurePosixPath(archive_path).parts
+    current = target_root
+    for part in parts:
+        try:
+            entries = os.listdir(current)
+        except OSError:
+            return  # Cannot list directory; treat as no existing entries.
+        part_lower = part.lower()
+        for entry in entries:
+            if entry.lower() == part_lower:
+                if entry != part:
+                    raise BundleError(
+                        f"import path {archive_path!r} has an alternate-case alias "
+                        f"at component {part!r} (existing on-disk entry: {entry!r}); "
+                        f"this would create a filesystem collision on case-sensitive "
+                        f"filesystems"
+                    )
+                # Exact match — descend for the next component.
+                current = current / part
+                break
+        else:
+            # No case-insensitive match at this level — path not yet on disk.
+            return
+
+
 def _validate_bundle_manifest_shape(doc: Any, archive_name: str) -> None:
     """Validate the shape, version, and entry records of a parsed
     ``bundle_manifest.json`` document (Group 1 repair).
@@ -901,47 +947,14 @@ def import_bundle(
                 f"resolution: {archive_path!r} → {dest_resolved}"
             )
 
-        # Round 5: alternate-case collision check.
-        # On case-insensitive filesystems 'profiles/Default.json' and
-        # 'profiles/default.json' address the same inode; detect collisions
-        # before writing so the policy is universal regardless of host FS.
-        # Exception: if both paths resolve to the SAME physical file (which
-        # happens on case-insensitive hosts like macOS during idempotent
-        # reimport), it is not a collision — allow it to continue to the
-        # immutability check.
-        lower_dest = target_layout.root / Path(comparison_key)
-        if lower_dest != dest and lower_dest.exists():
-            # Detect whether the existing on-disk file has a DIFFERENT filename
-            # case than the archive entry.  On case-insensitive hosts (macOS),
-            # lower_dest.exists() is True for ANY case variant, so we cannot
-            # rely on exists()/samefile() alone.  Instead, use os.listdir() on
-            # the parent directory to retrieve the ACTUAL on-disk entry name and
-            # compare it with the archive entry's filename.
-            #
-            # Allowed: reimport where the on-disk name exactly matches the
-            # archive entry name (same case) — passes through to the immutability
-            # check below.
-            #
-            # Rejected: archive entry name differs in case from the on-disk name
-            # — would create a second, differently-cased file on case-sensitive
-            # filesystems.
-            _is_same_name = False
-            try:
-                archive_filename = Path(archive_path).name
-                # lower_dest.name == archive_filename.lower() by construction.
-                lower_name = lower_dest.name
-                for entry in os.listdir(lower_dest.parent):
-                    if entry.lower() == lower_name:
-                        _is_same_name = (entry == archive_filename)
-                        break
-            except OSError:
-                pass
-            if not _is_same_name:
-                raise BundleError(
-                    f"import path {archive_path!r} has an alternate-case alias that "
-                    f"already exists on disk; importing this entry would create a "
-                    f"filesystem collision on case-sensitive filesystems"
-                )
+        # Round 6: component-by-component alternate-case collision check.
+        # Walks every path component against existing on-disk entries using
+        # os.listdir() so collisions are detected symmetrically — incoming
+        # mixed-case vs existing lowercase, incoming lowercase vs existing
+        # mixed-case, and parent-directory aliases — without depending on
+        # lower_dest.exists() (which misses the incoming-lowercase case) or
+        # samefile() (which conflates reimports with collisions on macOS).
+        _check_alternate_case_collision(archive_path, target_root)
 
         # Whole-run immutability (round 2): ALL files in a completed run dir
         # are protected once results/<run-id>/manifest.json exists.
