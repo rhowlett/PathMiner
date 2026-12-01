@@ -6,7 +6,7 @@
 **Effort:** high
 **Branch:** `ai/session-12-claude-runs-bundles`
 **Base commit:** `fc71f7129f8b0dc49b2c2fc0e94f0e183f62bc30`
-**Final commit:** (repair round — see repair evidence below)
+**Final commit:** `db5204257a3af1fd84aa3b8683d7f71da728fa18`
 **Status:** READY_FOR_REVIEW
 
 ---

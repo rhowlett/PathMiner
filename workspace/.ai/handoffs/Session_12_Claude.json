@@ -5,7 +5,7 @@
   "effort": "high",
   "status": "READY_FOR_REVIEW",
   "base_commit": "fc71f7129f8b0dc49b2c2fc0e94f0e183f62bc30",
-  "final_commit": null,
+  "final_commit": "db5204257a3af1fd84aa3b8683d7f71da728fa18",
   "branch": "ai/session-12-claude-runs-bundles",
   "patch_checksum": null,
   "punch_items": [
