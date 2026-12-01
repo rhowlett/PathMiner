@@ -95,13 +95,14 @@ def _cancelled_manifest(run_id: str) -> dict:
 
 
 def _succeeded_manifest(run_id: str) -> dict:
-    """Minimal valid manifest for a completed 'succeeded' run (round 2: includes
-    all S9.11 required provenance fields)."""
+    """Minimal valid manifest for a completed 'succeeded' run (round 3: includes
+    board_path in addition to all round-2 S9.11 required provenance fields)."""
     return {
         "schema_version": "1.0",
         "run_id": run_id,
         "timestamp": "2026-11-30T00:00:00Z",
         "status": "succeeded",
+        "board_path": "board/MyBoard.kicad_pcb",
         "board_hash": "abc123",
         "result_hash": "def456",
         "tool_version": "0.14.0",
@@ -597,8 +598,11 @@ def test_regression_safe_archive_path_rejects_windows_absolute(tmp_path: Path):
     Defect (pre-repair): _safe_archive_path used Path(path_str).is_absolute()
     which on POSIX returns False for 'C:\\path', silently allowing a Windows
     absolute path through the export/import path check.
+
+    Round 3: backslash rejection now fires before the Windows-absolute check,
+    so the match also covers 'backslash'.
     """
-    with pytest.raises(BundleError, match="absolute|Windows"):
+    with pytest.raises(BundleError, match="absolute|Windows|backslash"):
         _safe_archive_path("C:\\Users\\user\\evil.json")
 
 
@@ -608,14 +612,20 @@ def test_regression_safe_archive_path_rejects_backslash_traversal(tmp_path: Path
     Defect (pre-repair): _safe_archive_path split on '/' only, so '..' embedded
     in a backslash path was invisible: Path('..\\evil').parts on POSIX gives
     ['..\\evil'], not ['..', 'evil'].
+
+    Round 3: backslash rejection now fires first, so the match also covers
+    'backslash'.
     """
-    with pytest.raises(BundleError, match=r"\.\.|traversal"):
+    with pytest.raises(BundleError, match=r"\.\.|traversal|backslash"):
         _safe_archive_path("..\\evil.json")
 
 
 def test_regression_safe_archive_path_rejects_nested_backslash_traversal():
-    """'profiles\\..\\..\\evil' must be caught when split on backslash."""
-    with pytest.raises(BundleError, match=r"\.\.|traversal"):
+    """'profiles\\..\\..\\evil' must be caught (backslash or traversal).
+
+    Round 3: backslash rejection fires before the traversal split.
+    """
+    with pytest.raises(BundleError, match=r"\.\.|traversal|backslash"):
         _safe_archive_path("profiles\\..\\..\\evil.json")
 
 
@@ -1169,3 +1179,243 @@ def _remove_zip_entry(zip_path: Path, entry_name: str) -> None:
                 if item.filename != entry_name:
                     zout.writestr(item, zin.read(item.filename))
     shutil.move(str(tmp), str(zip_path))
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — round 3 (Areas 1, 2, 3)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_safe_archive_path_rejects_backslash(tmp_path: Path):
+    """A path containing a backslash must be rejected even without traversal.
+
+    Defect (pre-repair): 'profiles\\default.json' split into ['profiles',
+    'default.json'] — no '..' or '.' — and was silently accepted.  Windows-style
+    paths are not canonical archive paths and must be rejected at the character.
+    """
+    with pytest.raises(BundleError, match="backslash"):
+        _safe_archive_path("profiles\\default.json")
+
+
+def test_regression_safe_archive_path_rejects_drive_relative(tmp_path: Path):
+    """A Windows drive-relative path like 'C:relative.json' must be rejected.
+
+    Defect (pre-repair): ntpath.isabs('C:relative.json') returns False (it is
+    drive-relative, not absolute), so the Windows-absolute check passed silently.
+    """
+    with pytest.raises(BundleError, match="drive|Windows|qualifier"):
+        _safe_archive_path("C:relative.json")
+
+
+def test_regression_run_manifest_app_validation_in_verify(
+    tmp_path: Path, layout, bundle_path
+):
+    """verify_bundle must reject a run manifest with an absolute board_path.
+
+    Defect (pre-repair): _verify_zip only checked identity (run_id vs dir name)
+    and did not apply the full application rules from _validate_run_manifest.
+    A manifest with board_path='/Users/private/Board.kicad_pcb' passed
+    verify_bundle but was rejected by load_manifest after import.
+    """
+    rid = generate_run_id()
+    write_manifest(layout, _cancelled_manifest(rid))
+    export_bundle(layout, bundle_path, include_results=True)
+
+    # Tamper: replace the run manifest with one that has an absolute board_path.
+    bad_manifest = json.dumps({
+        "schema_version": "1.0",
+        "run_id": rid,
+        "timestamp": "2026-11-30T00:00:00Z",
+        "status": "cancelled",
+        "board_path": "/Users/private/Board.kicad_pcb",
+    }).encode()
+    bad_sha256 = hashlib.sha256(bad_manifest).hexdigest()
+
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    mkey = f"results/{rid}/manifest.json"
+    all_data[mkey] = bad_manifest
+    for entry in bm_doc["entries"]:
+        if entry["path"] == mkey:
+            entry["sha256"] = bad_sha256
+
+    tampered = tmp_path / "abs_board.pathminer.bundle"
+    with zipfile.ZipFile(tampered, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="absolute|board_path|application"):
+        verify_bundle(tampered)
+
+
+def test_regression_run_manifest_missing_board_path_rejected_by_verify(
+    tmp_path: Path, layout, bundle_path
+):
+    """verify_bundle must reject a succeeded manifest missing board_path.
+
+    Defect (pre-repair): _verify_zip used schema validation only; provenance
+    enforcement (board_path required for succeeded) was not applied, so a
+    succeeded manifest without board_path passed verify_bundle.
+    """
+    rid = generate_run_id()
+    write_manifest(layout, _cancelled_manifest(rid))
+    export_bundle(layout, bundle_path, include_results=True)
+
+    # Tamper: replace with a succeeded manifest that lacks board_path.
+    bad_manifest = json.dumps({
+        "schema_version": "1.0",
+        "run_id": rid,
+        "timestamp": "2026-11-30T00:00:00Z",
+        "status": "succeeded",
+        # board_path intentionally omitted
+        "board_hash": "abc123",
+        "result_hash": "def456",
+        "tool_version": "0.14.0",
+        "backend": "dense",
+        "input_hashes": {},
+        "schema_versions": {"run_manifest": "1.0"},
+        "settings": {},
+        "runtime_s": 1.23,
+    }).encode()
+    bad_sha256 = hashlib.sha256(bad_manifest).hexdigest()
+
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    mkey = f"results/{rid}/manifest.json"
+    all_data[mkey] = bad_manifest
+    for entry in bm_doc["entries"]:
+        if entry["path"] == mkey:
+            entry["sha256"] = bad_sha256
+
+    tampered = tmp_path / "no_board_path.pathminer.bundle"
+    with zipfile.ZipFile(tampered, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="board_path|provenance|application"):
+        verify_bundle(tampered)
+
+
+def test_regression_project_default_profile_absolute_rejected(
+    tmp_path: Path, layout, bundle_path
+):
+    """verify_bundle must reject a bundle whose project.json has an absolute default_profile.
+
+    Defect (pre-repair): _verify_zip only checked 'kicad_project' in project.json;
+    'default_profile' was not checked, so an absolute path in that field passed.
+    """
+    export_bundle(layout, bundle_path)
+
+    abs_project = json.dumps({
+        "schema_version": "1.0",
+        "project_id": "test",
+        "kicad_project": "relative/Board.kicad_pro",
+        "default_profile": "/absolute/path/default.json",
+    }).encode()
+    abs_sha256 = hashlib.sha256(abs_project).hexdigest()
+
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    all_data["project.json"] = abs_project
+    for entry in bm_doc["entries"]:
+        if entry["path"] == "project.json":
+            entry["sha256"] = abs_sha256
+
+    tampered = tmp_path / "abs_profile.pathminer.bundle"
+    with zipfile.ZipFile(tampered, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="default_profile|absolute|relative"):
+        verify_bundle(tampered)
+
+
+def test_regression_input_hash_missing_bundled_file_rejected(
+    tmp_path: Path, layout, bundle_path
+):
+    """verify_bundle must reject a bundle where a run manifest's input_hashes
+    references a project-local file (profiles/...) that is absent from the bundle.
+
+    Defect (pre-repair): _verify_zip did not cross-check input_hashes entries
+    against the bundle's file list; a missing profile file went undetected.
+    """
+    rid = generate_run_id()
+    # Write a succeeded manifest that claims profiles/absent.json was an input.
+    manifest_data = _succeeded_manifest(rid)
+    manifest_data["input_hashes"] = {
+        "profiles/absent.json": "a" * 64,
+    }
+    write_manifest(layout, manifest_data)
+    export_bundle(layout, bundle_path, include_results=True)
+
+    # Remove profiles/absent.json from the bundle's entries list (it was never
+    # there since the file doesn't exist on disk, but the manifest references it).
+    # We need to build the bundle manually with the reference but without the file.
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    # Verify the input_hashes reference is correctly present in the manifest.
+    mkey = f"results/{rid}/manifest.json"
+    loaded = json.loads(all_data[mkey])
+    assert loaded.get("input_hashes", {}).get("profiles/absent.json") is not None
+
+    with pytest.raises(BundleError, match="absent|missing|input_hashes"):
+        verify_bundle(bundle_path)
+
+
+def test_regression_input_hash_bundled_file_hash_mismatch_rejected(
+    tmp_path: Path, layout, bundle_path
+):
+    """verify_bundle must reject a bundle where input_hashes records a wrong hash
+    for a bundled profile file.
+
+    Defect (pre-repair): input_hashes checksums were not verified against the
+    actual bundle entry checksums, allowing a tampered profile to go undetected.
+    """
+    # Create a real profile file and write a succeeded manifest that hashes it.
+    profile_content = b'{"schema_version": "1.0", "id": "default"}\n'
+    real_hash = hashlib.sha256(profile_content).hexdigest()
+    (layout.profiles_dir / "default.json").write_bytes(profile_content)
+
+    rid = generate_run_id()
+    manifest_data = _succeeded_manifest(rid)
+    manifest_data["input_hashes"] = {"profiles/default.json": real_hash}
+    write_manifest(layout, manifest_data)
+    export_bundle(layout, bundle_path, include_results=True)
+
+    # Tamper: change the run manifest so input_hashes records a WRONG hash.
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    mkey = f"results/{rid}/manifest.json"
+    orig = json.loads(all_data[mkey])
+    orig["input_hashes"]["profiles/default.json"] = "b" * 64  # wrong hash
+    new_manifest = json.dumps(orig).encode()
+    all_data[mkey] = new_manifest
+    for entry in bm_doc["entries"]:
+        if entry["path"] == mkey:
+            entry["sha256"] = hashlib.sha256(new_manifest).hexdigest()
+
+    tampered = tmp_path / "wrong_hash.pathminer.bundle"
+    with zipfile.ZipFile(tampered, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="hash mismatch|input_hashes"):
+        verify_bundle(tampered)

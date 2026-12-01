@@ -75,15 +75,14 @@ def _minimal_manifest(run_id: str) -> dict:
 
 
 def _succeeded_manifest(run_id: str) -> dict:
-    """Minimal valid manifest for a completed 'succeeded' run (round 2: includes
-    all S9.11 required provenance fields — board_hash, result_hash, tool_version,
-    backend (non-empty) plus input_hashes, schema_versions, settings, runtime_s
-    (must be present))."""
+    """Minimal valid manifest for a completed 'succeeded' run (round 3: includes
+    board_path in addition to all round-2 S9.11 required provenance fields)."""
     return {
         "schema_version": "1.0",
         "run_id": run_id,
         "timestamp": "2026-11-30T00:00:00Z",
         "status": "succeeded",
+        "board_path": "board/MyBoard.kicad_pcb",
         "board_hash": "abc123",
         "result_hash": "def456",
         "tool_version": "0.14.0",
@@ -697,6 +696,7 @@ def test_regression_succeeded_requires_input_hashes(layout):
             "run_id": rid,
             "timestamp": "2026-11-30T00:00:00Z",
             "status": "succeeded",
+            "board_path": "board/MyBoard.kicad_pcb",
             "board_hash": "abc123",
             "result_hash": "def456",
             "tool_version": "0.14.0",
@@ -717,6 +717,7 @@ def test_regression_succeeded_requires_schema_versions(layout):
             "run_id": rid,
             "timestamp": "2026-11-30T00:00:00Z",
             "status": "succeeded",
+            "board_path": "board/MyBoard.kicad_pcb",
             "board_hash": "abc123",
             "result_hash": "def456",
             "tool_version": "0.14.0",
@@ -737,6 +738,7 @@ def test_regression_succeeded_requires_settings(layout):
             "run_id": rid,
             "timestamp": "2026-11-30T00:00:00Z",
             "status": "succeeded",
+            "board_path": "board/MyBoard.kicad_pcb",
             "board_hash": "abc123",
             "result_hash": "def456",
             "tool_version": "0.14.0",
@@ -757,6 +759,7 @@ def test_regression_succeeded_requires_runtime_s(layout):
             "run_id": rid,
             "timestamp": "2026-11-30T00:00:00Z",
             "status": "succeeded",
+            "board_path": "board/MyBoard.kicad_pcb",
             "board_hash": "abc123",
             "result_hash": "def456",
             "tool_version": "0.14.0",
@@ -784,3 +787,111 @@ def test_regression_create_run_dir_symlink_escape_rejected(layout, tmp_path: Pat
     evil_link.symlink_to(outside)
     with pytest.raises(RunStorageError, match="outside|escape|symlink"):
         create_run_dir(layout, rid)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — round 3 (Areas 2 & 3)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_succeeded_requires_board_path(layout):
+    """A 'succeeded' manifest missing 'board_path' must be rejected.
+
+    Defect (pre-repair): _REQUIRED_NON_EMPTY['succeeded'] did not list
+    'board_path'; a succeeded manifest with board_hash but no board_path was
+    silently accepted even though no report could identify which board was
+    analysed (DATA-011 / S9.11 provenance).
+    """
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match="board_path"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "succeeded",
+            # board_path intentionally omitted
+            "board_hash": "abc123",
+            "result_hash": "def456",
+            "tool_version": "0.14.0",
+            "backend": "dense",
+            "input_hashes": {},
+            "schema_versions": {"run_manifest": "1.0"},
+            "settings": {},
+            "runtime_s": 1.23,
+        })
+
+
+def test_regression_load_manifest_rejects_missing_board_path(tmp_path: Path):
+    """load_manifest must raise when a succeeded manifest lacks board_path.
+
+    Defect (pre-repair): provenance enforcement was only on write; a manifest
+    written directly to disk without board_path could be loaded silently, making
+    the run non-reproducible without raising an error.
+    """
+    import json
+
+    dir_name = "2026-11-30T00-00-00-aaaabbbb"
+    run_dir = tmp_path / dir_name
+    run_dir.mkdir()
+    manifest_file = run_dir / "manifest.json"
+    manifest_file.write_text(json.dumps({
+        "schema_version": "1.0",
+        "run_id": dir_name,
+        "timestamp": "2026-11-30T00:00:00Z",
+        "status": "succeeded",
+        # board_path intentionally omitted
+        "board_hash": "abc123",
+        "result_hash": "def456",
+        "tool_version": "0.14.0",
+        "backend": "dense",
+        "input_hashes": {},
+        "schema_versions": {"run_manifest": "1.0"},
+        "settings": {},
+        "runtime_s": 1.23,
+    }))
+    with pytest.raises(RunStorageError, match="board_path"):
+        load_manifest(run_dir)
+
+
+def test_regression_results_dir_symlink_escapes_project_root_rejected(
+    layout, tmp_path: Path
+):
+    """create_run_dir must raise when results/ itself is a symlink outside the project root.
+
+    Defect (pre-repair): only the resolved run_dir was checked against
+    results_dir.resolve(); if results_dir was a symlink to outside, runs were
+    written outside the project with no error.
+    """
+    import shutil
+
+    # Replace results/ with a symlink to an external directory.
+    outside = tmp_path / "outside_results"
+    outside.mkdir()
+    shutil.rmtree(layout.results_dir, ignore_errors=True)
+    layout.results_dir.symlink_to(outside)
+
+    rid = "2026-11-30T00-00-00-escapeee"
+    with pytest.raises(RunStorageError, match="outside|escape|project root"):
+        create_run_dir(layout, rid)
+
+
+def test_regression_run_alias_inside_results_rejected(layout, tmp_path: Path):
+    """create_run_dir must raise when results/<run_id> is a symlink to another run dir.
+
+    Defect (pre-repair): containment check only verified results/<run_id>
+    resolved inside results/; a symlink results/<a> → results/<b> would pass
+    (resolved IS inside results/) but write data under <b>'s name, corrupting
+    the run identity association.
+    """
+    layout.results_dir.mkdir(parents=True, exist_ok=True)
+    # Create the actual target directory first.
+    actual_rid = "2026-11-30T00-00-00-actualid"
+    actual_dir = layout.results_dir / actual_rid
+    actual_dir.mkdir()
+    # Create an alias: results/alias_id → results/actual_id
+    alias_rid = "2026-11-30T00-00-00-aliasrid"
+    alias_link = layout.results_dir / alias_rid
+    alias_link.symlink_to(actual_dir)
+
+    with pytest.raises(RunStorageError, match="alias|name.*expected|resolve"):
+        create_run_dir(layout, alias_rid)

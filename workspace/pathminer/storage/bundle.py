@@ -135,6 +135,16 @@ _EXACT_SCHEMA_KIND: Dict[str, str] = {
     "project.json": "project",
 }
 
+# Application-path fields in project.json that must be relative (round 3).
+# Mirrors pathminer.storage.project._APPLICATION_PATH_FIELDS.
+_PROJECT_APP_PATH_FIELDS: Tuple[str, ...] = ("kicad_project", "default_profile")
+
+# Subdirectory prefixes whose files are always bundled; files in input_hashes
+# with these prefixes must be present in the bundle (round 3 input-hash check).
+_BUNDLED_PREFIXES: Tuple[str, ...] = (
+    "profiles/", "selections/", "paths/", "components/", "signals/",
+)
+
 
 class BundleError(Exception):
     """A bundle operation failed: a checksum mismatch, path-traversal
@@ -167,6 +177,24 @@ def _safe_archive_path(path_str: str) -> str:
     """
     if not path_str:
         raise BundleError("bundle entry path must not be empty")
+
+    # Round 3: reject any backslash — the canonical archive format uses POSIX
+    # forward slashes only.  Backslash traversal was previously caught by
+    # splitting; now the character itself is disallowed so "profiles\default.json"
+    # and similar Windows-style paths are rejected before any further analysis.
+    if "\\" in path_str:
+        raise BundleError(
+            f"bundle entry path must not contain backslashes; "
+            f"use forward slashes only: {path_str!r}"
+        )
+
+    # Round 3: reject Windows drive-relative paths (e.g. "C:relative.json").
+    # ntpath.isabs returns False for these (they are drive-relative, not absolute)
+    # so they pass the Windows-absolute check below.  Reject them explicitly.
+    if len(path_str) >= 2 and path_str[1] == ":" and path_str[0].isalpha():
+        raise BundleError(
+            f"bundle entry path must not contain a Windows drive qualifier: {path_str!r}"
+        )
 
     # Check absolute — POSIX and Windows forms, regardless of host OS.
     if posixpath.isabs(path_str):
@@ -411,6 +439,7 @@ def _verify_zip(zf: zipfile.ZipFile, archive_name: str) -> Dict[str, Any]:
 
     # Verify checksums and validate enclosed documents.
     mismatches: List[str] = []
+    run_manifests_collected: List[Dict[str, Any]] = []
     for entry in entries:
         archive_path = entry.get("path", "")
         expected_sha256 = entry.get("sha256", "")
@@ -456,25 +485,32 @@ def _verify_zip(zf: zipfile.ZipFile, archive_name: str) -> Dict[str, Any]:
 
             # Application-policy checks for specific entries.
             if archive_path == "project.json" and isinstance(doc, dict):
-                kicad_proj = doc.get("kicad_project")
-                if isinstance(kicad_proj, str):
-                    if posixpath.isabs(kicad_proj) or ntpath.isabs(kicad_proj):
-                        mismatches.append(
-                            f"{archive_path!r}: 'kicad_project' field must be "
-                            f"a relative path, not absolute: {kicad_proj!r}"
-                        )
+                # Round 3: check ALL application-path fields (not just kicad_project).
+                for _app_field in _PROJECT_APP_PATH_FIELDS:
+                    _app_val = doc.get(_app_field)
+                    if isinstance(_app_val, str):
+                        if posixpath.isabs(_app_val) or ntpath.isabs(_app_val):
+                            mismatches.append(
+                                f"{archive_path!r}: {_app_field!r} field must be "
+                                f"a relative path, not absolute: {_app_val!r}"
+                            )
 
             if kind == "run_manifest" and isinstance(doc, dict):
-                # Identity check: manifest run_id must match the archive dir name.
+                # Round 3: delegate full application validation to
+                # _validate_run_manifest (identity + path safety + provenance).
+                # This replaces the hand-written identity-only check and
+                # ensures the same rules apply inside a bundle as on disk.
                 parts_rm = tuple(PurePosixPath(archive_path).parts)
-                if len(parts_rm) == 3:
-                    expected_rid = parts_rm[1]
-                    manifest_rid = doc.get("run_id")
-                    if manifest_rid is not None and manifest_rid != expected_rid:
-                        mismatches.append(
-                            f"{archive_path!r}: manifest run_id {manifest_rid!r} "
-                            f"does not match archive directory name {expected_rid!r}"
-                        )
+                dir_run_id = parts_rm[1] if len(parts_rm) == 3 else None
+                try:
+                    _runs._validate_run_manifest(doc, dir_run_id=dir_run_id)
+                except (_runs.RunStorageError, ValidationError) as exc:
+                    mismatches.append(
+                        f"{archive_path!r} failed application validation: {exc}"
+                    )
+                # Collect even on failure so the input-hash dependency check
+                # can surface additional errors from the same manifest.
+                run_manifests_collected.append(doc)
 
     # Required entries: project.json + all registered schema files.
     listed_paths = {entry.get("path", "") for entry in entries}
@@ -485,6 +521,33 @@ def _verify_zip(zf: zipfile.ZipFile, archive_name: str) -> Dict[str, Any]:
             f"bundle missing required entry: {p!r}"
             for p in sorted(missing_required)
         )
+
+    # Round 3: input-hash dependency check.
+    # For each collected run manifest, verify that files in input_hashes whose
+    # paths fall under a bundled subdirectory are present in the bundle with
+    # matching checksums.  External files (e.g. .kicad_pcb board files that
+    # live outside .pathminer/) are not bundled and are exempt from this check.
+    bundled_checksums = {entry.get("path", ""): entry.get("sha256", "") for entry in entries}
+    for manifest_doc in run_manifests_collected:
+        input_hashes = manifest_doc.get("input_hashes")
+        if not isinstance(input_hashes, dict):
+            continue
+        run_id_str = manifest_doc.get("run_id", "<unknown>")
+        for input_path, expected_hash in input_hashes.items():
+            if not isinstance(input_path, str):
+                continue
+            if any(input_path.startswith(prefix) for prefix in _BUNDLED_PREFIXES):
+                if input_path not in bundled_checksums:
+                    mismatches.append(
+                        f"run {run_id_str!r}: input_hashes references bundled "
+                        f"file {input_path!r} which is absent from the bundle"
+                    )
+                elif expected_hash and bundled_checksums[input_path] != expected_hash:
+                    mismatches.append(
+                        f"run {run_id_str!r}: input_hashes[{input_path!r}] "
+                        f"hash mismatch: expected {expected_hash!r}, "
+                        f"bundle has {bundled_checksums[input_path]!r}"
+                    )
 
     if mismatches:
         raise BundleError(

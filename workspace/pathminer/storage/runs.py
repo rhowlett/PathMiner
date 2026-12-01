@@ -79,7 +79,7 @@ PathLike = Union[str, Path]
 
 # Fields that must be PRESENT AND NON-EMPTY for each status (S9.11 provenance).
 _REQUIRED_NON_EMPTY: Mapping[str, List[str]] = {
-    "succeeded": ["board_hash", "result_hash", "tool_version", "backend"],
+    "succeeded": ["board_path", "board_hash", "result_hash", "tool_version", "backend"],
     "failed": ["board_hash", "tool_version"],
     "cancelled": [],
 }
@@ -282,18 +282,40 @@ def create_run_dir(layout: ProjectLayout, run_id: str) -> Path:
     """Create ``results/<run-id>/`` and return its path.
 
     Idempotent: an existing directory is left unchanged.  Run ID is validated
-    before any filesystem access (Group 2 repair).  After mkdir, the resolved
-    path is verified to remain within ``results/`` (round 2: symlink containment).
+    before any filesystem access.  Round 3: results_dir must be within the
+    project root (checked before mkdir); after mkdir the resolved directory
+    must be directly under results/ with its name equal to run_id (catches
+    symlink aliases inside results/ and results/ pointing outside the project).
     """
     run_dir = run_dir_for(layout, run_id)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    # Symlink containment: the resolved directory must stay inside results/.
-    resolved = run_dir.resolve()
-    results_root = layout.results_dir.resolve()
-    if not resolved.is_relative_to(results_root):
+
+    # Round 3: verify results_dir itself is within the project root BEFORE
+    # creating anything.  Prevents writing outside the project when results/
+    # is a symlink to an external directory.
+    results_resolved = layout.results_dir.resolve()
+    project_root_resolved = layout.root.resolve()
+    if not results_resolved.is_relative_to(project_root_resolved):
         raise RunStorageError(
-            f"run directory {run_dir} resolves to {resolved}, which is outside "
-            f"the results directory {results_root}; possible symlink escape"
+            f"results directory {layout.results_dir} resolves to "
+            f"{results_resolved}, which is outside the project root "
+            f"{project_root_resolved}; possible symlink escape"
+        )
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    # Post-mkdir: the resolved directory must be DIRECTLY under results/ with
+    # the expected name.  A symlink alias results/<a> → results/<b> would
+    # make resolved.name == <b> (not run_id), and both would be caught here.
+    resolved = run_dir.resolve()
+    if resolved.parent != results_resolved:
+        raise RunStorageError(
+            f"run directory {run_dir} resolves to {resolved}, which is not "
+            f"directly under {results_resolved}; possible symlink escape"
+        )
+    if resolved.name != run_id:
+        raise RunStorageError(
+            f"run directory resolves to name {resolved.name!r} but expected "
+            f"{run_id!r}; possible symlink alias inside results directory"
         )
     return run_dir
 
