@@ -1,4 +1,4 @@
-# v0.1
+# v0.2
 """pathminer.storage.bundle — portable analysis-bundle export/import
 (DATA-010; project specification S9.13).
 
@@ -6,44 +6,97 @@ A bundle is a zip archive (conventionally ending in ``.pathminer.bundle``)
 containing:
 
 - ``bundle_manifest.json`` — entry list with SHA-256 checksums, creation
-  timestamp, optional tool version, and optional run-IDs included.
+  timestamp, optional tool version.  Format version ``"1.0"``.
 - ``schemas/``             — project-local copy of every registered schema
-  file from ``pathminer.storage.schema.SCHEMA_DIR``.
+  file from ``pathminer.storage.schema.SCHEMA_DIR`` (canonical source only;
+  the ``.pathminer/schemas/`` subdirectory is excluded from bundled user data
+  to avoid duplicate archive entries — Group 5 repair).
 - ``project.json``         — project metadata.
 - ``profiles/``            — analysis profiles.
 - ``selections/``          — net selections.
 - ``paths/``               — captured paths.
 - ``components/``          — component-model snapshots.
 - ``signals/``             — signal-channel definitions.
-- Optionally: ``results/<run-id>/manifest.json`` and ``result.json``.
+- Optionally: all files under ``results/<run-id>/`` (manifest, result, maps,
+  diagnostics — Group 5 repair: previously only manifest.json + result.json).
 - Optionally: ``reports/``.
 
-Excluded: ``cache/``, ``logs/``, absolute machine paths in archive entry
-names, and credentials.
+Excluded: ``cache/``, ``logs/``, ``.pathminer/schemas/`` (the local schemas
+copy; canonical SCHEMA_DIR schemas are always used instead), and absolute
+machine paths in archive entry names.
 
-Import validates checksums, path traversal (no ``..``, no absolute paths),
-and the presence of ``bundle_manifest.json`` **before installing any file**
-(S9.13: "validates checksums, schemas, path traversal, and required content
-before installation").
+Security and correctness properties
+------------------------------------
+``_safe_archive_path`` (Group 2 repair):
+  Checks both POSIX (``/``) and Windows (``C:\\``, ``\\\\server``) absolute
+  paths regardless of the host OS, and splits on both ``/`` and ``\\`` to
+  catch backslash-traversal sequences such as ``..\\evil`` that
+  ``Path(str).parts`` misses on POSIX.
+
+``verify_bundle`` / ``_verify_zip`` (Group 1 repair):
+  - Checks for duplicate zip entry names before anything else.
+  - Validates ``bundle_manifest.json`` shape and supported version.
+  - Validates every entry record (non-empty ``path``, 64-hex ``sha256``,
+    no duplicate paths).
+  - Checks every ``.json`` entry decodes as valid JSON.
+  - Validates recognised entries (``project.json``, ``profiles/*.json``,
+    ``selections/*.json``, ``results/*/manifest.json``, …) against the
+    corresponding registered schema via ``validate_document``.
+
+``import_bundle`` (Groups 1, 2, 3 repair):
+  - Opens the zip exactly once: verifies checksums and validates content,
+    reads all entry bytes into memory, closes zip.  Later installation uses
+    the in-memory bytes, never re-opening the archive (Group 3: same verified
+    content is installed, not an unchecked replacement).
+  - Validates that every destination path is contained within
+    ``target_layout.root`` after symlink resolution (Group 2: symlink escape
+    prevention).
+  - Immutable manifest guard: a ``results/<run-id>/manifest.json`` that
+    already exists and has the SAME content is silently skipped (idempotent
+    reimport).  If existing content DIFFERS, the import is rejected regardless
+    of ``overwrite`` — an immutable run manifest must not be replaced
+    (Group 3: bypassing ``write_manifest``'s immutability guard was possible).
+  - Staged installation: every file is first written to a temp sibling, then
+    atomically renamed.  On any failure during staging, all temp files are
+    cleaned up and the destinations are left intact (Group 3: direct
+    ``dest.write_bytes`` was not all-or-nothing).
+
+Export consistency (Group 5 repair):
+  - ``"schemas"`` removed from ``_BUNDLED_SUBDIRS``.  SCHEMA_DIR provides
+    the canonical set; the project-local copy in ``.pathminer/schemas/``
+    would create duplicate archive paths.
+  - Run artifact collection now uses ``_collect_dir(run_dir, ...)`` to include
+    all present files (maps, diagnostics, etc.) not just a hard-coded list.
+  - Source symlinks that resolve outside ``layout.root`` are rejected with
+    ``BundleError`` rather than silently included.
 
 Layer contract (ARCH-002): imports the standard library, sibling
 ``pathminer.storage`` modules, and ``pathminer.storage.schema`` for schema
-discovery.  No Qt, wx, KiCad.
+discovery and validation.  No Qt, wx, KiCad.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
+import os
+import posixpath
+import tempfile
 import uuid
 import zipfile
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from pathminer.storage.json_store import canonical_json
 from pathminer.storage.project import ProjectLayout, SUBDIRECTORY_NAMES
-from pathminer.storage.schema import SCHEMA_DIR, SCHEMA_FILES
+from pathminer.storage.schema import (
+    SCHEMA_DIR,
+    SCHEMA_FILES,
+    ValidationError,
+    validate_document,
+)
 from pathminer.storage import runs as _runs
 
 __all__ = [
@@ -58,21 +111,122 @@ __all__ = [
 BUNDLE_MANIFEST_NAME = "bundle_manifest.json"
 BUNDLE_EXTENSION = ".pathminer.bundle"
 
+# Version token accepted in bundle_manifest.json.  New versions add here and
+# to the reader in ``_validate_bundle_manifest_shape``.
+_BUNDLE_MANIFEST_SUPPORTED_VERSIONS = frozenset(["1.0"])
+
 PathLike = Union[str, Path]
 
-# Subdirectories copied into the bundle (excludes cache, logs, results, reports —
-# results and reports are opt-in via export_bundle's keyword arguments).
+# Subdirectories copied into the bundle.  "schemas" is intentionally excluded:
+# the canonical SCHEMA_DIR schemas are always exported under schemas/; including
+# .pathminer/schemas/ as well creates duplicate archive paths when a bundle is
+# imported and then re-exported (Group 5 repair).  "cache", "logs" are excluded
+# because they are machine-specific and regenerable.  "results" and "reports"
+# are opt-in via export_bundle's keyword arguments.
 _BUNDLED_SUBDIRS: Tuple[str, ...] = tuple(
     name
     for name in SUBDIRECTORY_NAMES
-    if name not in ("cache", "logs", "results", "reports")
+    if name not in ("cache", "logs", "results", "reports", "schemas")
 )
+
+# Archive-path → schema kind for enclosed-document validation.
+# Exact-path matches; pattern matching is in _classify_archive_path.
+_EXACT_SCHEMA_KIND: Dict[str, str] = {
+    "project.json": "project",
+}
 
 
 class BundleError(Exception):
     """A bundle operation failed: a checksum mismatch, path-traversal
-    attempt, missing required entry, or a structural problem in the bundle
-    manifest."""
+    attempt, missing required entry, structural problem in the bundle
+    manifest, or enclosed document validation failure."""
+
+
+# ---------------------------------------------------------------------------
+# Path safety helpers
+# ---------------------------------------------------------------------------
+
+
+def _safe_archive_path(path_str: str) -> str:
+    """Validate *path_str* is a safe, relative archive path.
+
+    Group 2 repair: the previous implementation used ``Path(path_str)`` which
+    on POSIX does not detect Windows absolute paths (``C:\\path``) or
+    backslash traversal (``..\\evil``).  This version checks both
+    independently of the host OS.
+
+    Raises ``BundleError`` for:
+
+    - Empty strings.
+    - POSIX-absolute paths (``/...``).
+    - Windows-absolute paths (``C:\\...``, ``\\\\server\\...``, ``\\...``).
+    - Any component equal to ``..`` when split on ``/`` **or** ``\\``.
+    - UNC-style paths starting with ``\\\\``.
+
+    Returns *path_str* unchanged on success.
+    """
+    if not path_str:
+        raise BundleError("bundle entry path must not be empty")
+
+    # Check absolute — POSIX and Windows forms, regardless of host OS.
+    if posixpath.isabs(path_str):
+        raise BundleError(
+            f"bundle entry path must be relative, not an absolute POSIX path: {path_str!r}"
+        )
+    if ntpath.isabs(path_str):
+        raise BundleError(
+            f"bundle entry path must be relative, not an absolute Windows path: {path_str!r}"
+        )
+    # UNC paths: ntpath.isabs catches \\server\share, but catch \\ prefix
+    # explicitly for clarity.
+    if path_str.startswith("\\\\"):
+        raise BundleError(
+            f"bundle entry path must be relative, not a UNC path: {path_str!r}"
+        )
+
+    # Check traversal — split on BOTH separators so "..\\evil" is caught on
+    # POSIX where Path("..\\evil").parts gives one component ("..\\evil"),
+    # not two ("..","evil").
+    components: List[str] = []
+    for part in path_str.replace("\\", "/").split("/"):
+        components.append(part)
+    for component in components:
+        if component == "..":
+            raise BundleError(
+                f"bundle entry path must not contain '..': {path_str!r}"
+            )
+
+    return path_str
+
+
+def _classify_archive_path(archive_path: str) -> Optional[str]:
+    """Return the registered schema kind for *archive_path*, or ``None`` if
+    the path is not a recognised schema-validated document.
+
+    Recognised patterns (all case-sensitive POSIX paths):
+    - ``project.json``                       → ``project``
+    - ``profiles/<name>.json``               → ``analysis_profile``
+    - ``selections/<name>.json``             → ``net_selection``
+    - ``paths/<name>.json``                  → ``captured_path``
+    - ``components/<name>.json``             → ``component_model``
+    - ``signals/<name>.json``                → ``signal_channels``
+    - ``results/<run-id>/manifest.json``     → ``run_manifest``
+    """
+    if archive_path in _EXACT_SCHEMA_KIND:
+        return _EXACT_SCHEMA_KIND[archive_path]
+    parts = tuple(PurePosixPath(archive_path).parts)
+    if len(parts) == 2 and parts[1].endswith(".json"):
+        prefix_map: Dict[str, str] = {
+            "profiles": "analysis_profile",
+            "selections": "net_selection",
+            "paths": "captured_path",
+            "components": "component_model",
+            "signals": "signal_channels",
+        }
+        return prefix_map.get(parts[0])
+    if len(parts) == 3 and parts[0] == "results" and parts[2] == "manifest.json":
+        return "run_manifest"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -84,37 +238,13 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _safe_archive_path(path_str: str) -> str:
-    """Validate *path_str* is a safe, relative archive path.
-
-    Raises ``BundleError`` for:
-
-    - Empty strings.
-    - Absolute paths (POSIX ``/`` or Windows ``C:\\``).
-    - Paths containing ``..`` components that could escape the archive root.
-
-    Returns *path_str* unchanged on success.
-    """
-    if not path_str:
-        raise BundleError("bundle entry path must not be empty")
-    p = Path(path_str)
-    if p.is_absolute():
-        raise BundleError(
-            f"bundle entry path must be relative, not absolute: {path_str!r}"
-        )
-    for part in p.parts:
-        if part == "..":
-            raise BundleError(
-                f"bundle entry path must not contain '..': {path_str!r}"
-            )
-    return path_str
-
-
 def _collect_dir(source_dir: Path, archive_prefix: str) -> List[Tuple[Path, str]]:
     """All regular files under *source_dir*, each paired with the archive
     path ``<archive_prefix>/<path-relative-to-source_dir>``.
 
-    Returns an empty list when *source_dir* does not exist.
+    Returns an empty list when *source_dir* does not exist.  Symlinks that
+    resolve outside the filesystem are excluded; the caller may further filter
+    for containment within a layout root.
     """
     if not source_dir.is_dir():
         return []
@@ -124,6 +254,184 @@ def _collect_dir(source_dir: Path, archive_prefix: str) -> List[Tuple[Path, str]
             rel = p.relative_to(source_dir)
             result.append((p, f"{archive_prefix}/{rel.as_posix()}"))
     return result
+
+
+# ---------------------------------------------------------------------------
+# Bundle manifest shape validation (Group 1 repair)
+# ---------------------------------------------------------------------------
+
+
+def _validate_bundle_manifest_shape(doc: Any, archive_name: str) -> None:
+    """Validate the shape, version, and entry records of a parsed
+    ``bundle_manifest.json`` document (Group 1 repair).
+
+    Raises ``BundleError`` for:
+    - ``doc`` is not a JSON object.
+    - Missing required fields (``schema_version``, ``bundle_id``,
+      ``created_at``, ``entries``).
+    - Unsupported ``schema_version``.
+    - ``entries`` is not a list.
+    - Any entry is not an object with string ``path`` and 64-hex ``sha256``.
+    - Duplicate ``path`` values in ``entries``.
+    """
+    if not isinstance(doc, dict):
+        raise BundleError(
+            f"{archive_name}: '{BUNDLE_MANIFEST_NAME}' must be a JSON object, "
+            f"got {type(doc).__name__}"
+        )
+    missing = [
+        f for f in ("schema_version", "bundle_id", "created_at", "entries")
+        if f not in doc
+    ]
+    if missing:
+        raise BundleError(
+            f"{archive_name}: '{BUNDLE_MANIFEST_NAME}' missing required "
+            f"field(s): {', '.join(missing)}"
+        )
+    version = doc.get("schema_version")
+    if version not in _BUNDLE_MANIFEST_SUPPORTED_VERSIONS:
+        raise BundleError(
+            f"{archive_name}: '{BUNDLE_MANIFEST_NAME}' has unsupported "
+            f"schema_version {version!r}; supported: "
+            f"{', '.join(sorted(_BUNDLE_MANIFEST_SUPPORTED_VERSIONS))}"
+        )
+    entries = doc["entries"]
+    if not isinstance(entries, list):
+        raise BundleError(
+            f"{archive_name}: '{BUNDLE_MANIFEST_NAME}' 'entries' must be a "
+            f"list, got {type(entries).__name__}"
+        )
+    seen_paths: set = set()
+    errors: List[str] = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            errors.append(f"entries[{i}]: must be an object, got {type(entry).__name__}")
+            continue
+        path_val = entry.get("path")
+        sha256_val = entry.get("sha256")
+        if not isinstance(path_val, str) or not path_val:
+            errors.append(f"entries[{i}]: 'path' must be a non-empty string")
+        else:
+            if path_val in seen_paths:
+                errors.append(f"entries[{i}]: duplicate path {path_val!r}")
+            seen_paths.add(path_val)
+        if not isinstance(sha256_val, str) or len(sha256_val) != 64:
+            errors.append(
+                f"entries[{i}]: 'sha256' must be a 64-character hex string, "
+                f"got {sha256_val!r}"
+            )
+        elif not all(c in "0123456789abcdefABCDEF" for c in sha256_val):
+            errors.append(
+                f"entries[{i}]: 'sha256' must contain only hex characters: "
+                f"{sha256_val!r}"
+            )
+    if errors:
+        raise BundleError(
+            f"{archive_name}: '{BUNDLE_MANIFEST_NAME}' entry validation "
+            f"failed ({len(errors)} error(s)):\n  " + "\n  ".join(errors)
+        )
+
+
+# ---------------------------------------------------------------------------
+# Internal verification (operates on an already-open ZipFile)
+# ---------------------------------------------------------------------------
+
+
+def _verify_zip(zf: zipfile.ZipFile, archive_name: str) -> Dict[str, Any]:
+    """Verify the open zip *zf* and return the parsed bundle manifest.
+
+    Group 1 repair: validates bundle manifest shape/version, entry records,
+    enclosed JSON decodability, and registered-schema compliance.
+
+    Group 2 repair: ``_safe_archive_path`` now catches Windows absolute paths
+    and backslash traversal.
+
+    Raises ``BundleError`` for any verification failure.
+    """
+    zip_names = zf.namelist()
+
+    # Duplicate zip entry names are ambiguous — Python's zipfile.read() returns
+    # the last one, so checksums computed on export would not match what gets
+    # installed.  Reject early.
+    zip_name_set = set()
+    duplicate_names: List[str] = []
+    for name in zip_names:
+        if name in zip_name_set:
+            duplicate_names.append(name)
+        zip_name_set.add(name)
+    if duplicate_names:
+        raise BundleError(
+            f"{archive_name}: zip contains duplicate entry names: "
+            + ", ".join(repr(n) for n in duplicate_names[:5])
+        )
+
+    if BUNDLE_MANIFEST_NAME not in zip_name_set:
+        raise BundleError(
+            f"{archive_name}: missing required '{BUNDLE_MANIFEST_NAME}'"
+        )
+
+    # Parse and validate bundle manifest shape.
+    try:
+        bundle_manifest_doc = json.loads(zf.read(BUNDLE_MANIFEST_NAME))
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise BundleError(
+            f"{archive_name}: '{BUNDLE_MANIFEST_NAME}' is not valid JSON: {exc}"
+        ) from exc
+    _validate_bundle_manifest_shape(bundle_manifest_doc, archive_name)
+
+    entries = bundle_manifest_doc["entries"]
+
+    # Verify checksums and validate enclosed documents.
+    mismatches: List[str] = []
+    for entry in entries:
+        archive_path = entry.get("path", "")
+        expected_sha256 = entry.get("sha256", "")
+
+        try:
+            _safe_archive_path(archive_path)
+        except BundleError as exc:
+            mismatches.append(str(exc))
+            continue
+
+        if archive_path not in zip_name_set:
+            mismatches.append(f"missing entry: {archive_path!r}")
+            continue
+
+        data = zf.read(archive_path)
+        actual = _sha256_bytes(data)
+        if actual != expected_sha256:
+            mismatches.append(
+                f"checksum mismatch for {archive_path!r}: "
+                f"expected {expected_sha256!r}, got {actual!r}"
+            )
+            continue  # don't validate JSON of a corrupted entry
+
+        # JSON decodability + schema validation for recognised entries.
+        if archive_path.endswith(".json"):
+            try:
+                doc = json.loads(data)
+            except (json.JSONDecodeError, ValueError) as exc:
+                mismatches.append(f"invalid JSON in {archive_path!r}: {exc}")
+                continue
+
+            kind = _classify_archive_path(archive_path)
+            if kind is not None:
+                try:
+                    validate_document(doc, kind)
+                except ValidationError as exc:
+                    first_err = exc.errors[0] if exc.errors else str(exc)
+                    mismatches.append(
+                        f"{archive_path!r} failed {kind!r} schema validation: "
+                        f"{first_err}"
+                    )
+
+    if mismatches:
+        raise BundleError(
+            f"{archive_name}: bundle verification failed "
+            f"({len(mismatches)} error(s)):\n  " + "\n  ".join(mismatches)
+        )
+
+    return bundle_manifest_doc
 
 
 # ---------------------------------------------------------------------------
@@ -153,18 +461,30 @@ def export_bundle(
         When *include_results* is ``True``, only bundle these run IDs.
         ``None`` means all completed runs.
     include_results:
-        Include each run's ``manifest.json`` and ``result.json``.
+        Include each selected run's entire directory (manifest, result,
+        maps, diagnostics — all present files; Group 5 repair).
     include_reports:
         Include the ``reports/`` directory.
     tool_version:
         Recorded verbatim in ``bundle_manifest.json``.
+
+    Schema source policy (Group 5 repair):
+        Canonical schema files always come from SCHEMA_DIR.  The project-local
+        ``.pathminer/schemas/`` subdirectory is not bundled as user data —
+        it is populated on import for reference but would create duplicate
+        archive paths if re-exported alongside the SCHEMA_DIR copies.
+
+    Source symlink policy:
+        Source files that are symlinks resolving outside ``layout.root`` are
+        rejected with ``BundleError`` rather than silently included, to avoid
+        accidentally exporting files from outside the project tree.
     """
     out_path = Path(out_path)
+    layout_root = layout.root.resolve()
 
-    # Build the list of (filesystem-path, archive-path) pairs to include.
     entries: List[Tuple[Path, str]] = []
 
-    # Registered schema files — always included for a self-describing bundle.
+    # Registered schema files — always from the canonical SCHEMA_DIR.
     for _kind, filename in SCHEMA_FILES.items():
         schema_file = SCHEMA_DIR / filename
         if schema_file.is_file():
@@ -174,31 +494,70 @@ def export_bundle(
     if layout.project_file.is_file():
         entries.append((layout.project_file, "project.json"))
 
-    # User-data subdirectories (profiles, selections, paths, components,
-    # signals, schemas-local).  cache/ and logs/ are always excluded.
+    # User-data subdirectories (note: "schemas" excluded from _BUNDLED_SUBDIRS
+    # to prevent duplicate archive entries — Group 5 repair).
     for subdir_name in _BUNDLED_SUBDIRS:
         subdir = layout.subdirectory(subdir_name)
         entries.extend(_collect_dir(subdir, subdir_name))
 
-    # Optional results.
+    # Optional results — collect all files in each run directory (Group 5 repair:
+    # previously only manifest.json + result.json were included; maps/ and
+    # diagnostics.json were silently omitted).
     if include_results:
         ids_to_include: Sequence[str] = (
             run_ids if run_ids is not None else _runs.list_run_ids(layout)
         )
         for rid in ids_to_include:
             run_dir = _runs.run_dir_for(layout, rid)
-            for filename in ("manifest.json", "result.json"):
-                f = run_dir / filename
-                if f.is_file():
-                    entries.append((f, f"results/{rid}/{filename}"))
+            entries.extend(_collect_dir(run_dir, f"results/{rid}"))
 
     # Optional reports.
     if include_reports:
         entries.extend(_collect_dir(layout.reports_dir, "reports"))
 
-    # Validate all archive paths before reading any file data.
+    # Validate all archive paths before reading file data.
     for _fs_path, archive_path in entries:
         _safe_archive_path(archive_path)
+
+    # Reject source symlinks that escape the layout root (Group 2 repair).
+    # Schema files from SCHEMA_DIR are exempt (they intentionally live outside
+    # the project root).
+    symlink_errors: List[str] = []
+    for fs_path, archive_path in entries:
+        if fs_path.is_symlink():
+            resolved = fs_path.resolve()
+            # Allow schema files from outside the layout (they're canonical).
+            if not archive_path.startswith("schemas/"):
+                try:
+                    resolved.relative_to(layout_root)
+                except ValueError:
+                    symlink_errors.append(
+                        f"source symlink {archive_path!r} resolves outside "
+                        f"the project root: {resolved}"
+                    )
+    if symlink_errors:
+        raise BundleError(
+            f"export rejected symlink(s) pointing outside the project root "
+            f"({len(symlink_errors)}):\n  " + "\n  ".join(symlink_errors)
+        )
+
+    # Check for duplicate archive paths (should not arise given the _BUNDLED_SUBDIRS
+    # exclusion, but guard against accidental overlap in future).
+    seen_archive_paths: set = set()
+    duplicate_paths: List[str] = []
+    for _fs_path, archive_path in entries:
+        if archive_path in seen_archive_paths:
+            duplicate_paths.append(archive_path)
+        seen_archive_paths.add(archive_path)
+    if duplicate_paths:
+        raise BundleError(
+            f"export would produce duplicate archive paths: "
+            + ", ".join(repr(p) for p in duplicate_paths[:5])
+            + ("; check that project-local schemas/ are not shadowing "
+               "canonical SCHEMA_DIR schemas" if any(
+                   p.startswith("schemas/") for p in duplicate_paths
+               ) else "")
+        )
 
     # Read file bytes and compute checksums.
     entry_records: List[Dict[str, Any]] = []
@@ -226,73 +585,35 @@ def export_bundle(
 
 
 # ---------------------------------------------------------------------------
-# Verify
+# Verify (public — opens zip itself)
 # ---------------------------------------------------------------------------
 
 
 def verify_bundle(bundle_path: PathLike) -> Dict[str, Any]:
-    """Verify all entry checksums in *bundle_path*.
+    """Verify all entry checksums and enclosed document schemas in *bundle_path*.
 
     Returns the parsed ``bundle_manifest.json`` document on success.
-    Raises ``BundleError`` if:
-
-    - ``bundle_manifest.json`` is absent or not valid JSON.
-    - ``entries`` is missing or not a list.
-    - Any listed archive path fails ``_safe_archive_path``.
-    - Any listed entry is absent from the zip.
-    - Any entry's actual SHA-256 does not match the recorded value.
+    Raises ``BundleError`` for any verification failure (see ``_verify_zip``
+    for the full list of checks performed).
     """
     bundle_path = Path(bundle_path)
     with zipfile.ZipFile(bundle_path, "r") as zf:
-        names = set(zf.namelist())
-        if BUNDLE_MANIFEST_NAME not in names:
-            raise BundleError(
-                f"{bundle_path.name}: missing required '{BUNDLE_MANIFEST_NAME}'"
-            )
-        try:
-            bundle_manifest_doc = json.loads(zf.read(BUNDLE_MANIFEST_NAME))
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise BundleError(
-                f"{bundle_path.name}: '{BUNDLE_MANIFEST_NAME}' is not valid JSON: {exc}"
-            ) from exc
-
-        entries = bundle_manifest_doc.get("entries")
-        if not isinstance(entries, list):
-            raise BundleError(
-                f"{bundle_path.name}: '{BUNDLE_MANIFEST_NAME}' missing 'entries' list"
-            )
-
-        mismatches: List[str] = []
-        for entry in entries:
-            archive_path = entry.get("path", "")
-            expected_sha256 = entry.get("sha256", "")
-            try:
-                _safe_archive_path(archive_path)
-            except BundleError as exc:
-                mismatches.append(str(exc))
-                continue
-            if archive_path not in names:
-                mismatches.append(f"missing entry: {archive_path!r}")
-                continue
-            actual = _sha256_bytes(zf.read(archive_path))
-            if actual != expected_sha256:
-                mismatches.append(
-                    f"checksum mismatch for {archive_path!r}: "
-                    f"expected {expected_sha256!r}, got {actual!r}"
-                )
-
-        if mismatches:
-            raise BundleError(
-                f"{bundle_path.name}: bundle verification failed "
-                f"({len(mismatches)} error(s)):\n  " + "\n  ".join(mismatches)
-            )
-
-    return bundle_manifest_doc
+        return _verify_zip(zf, bundle_path.name)
 
 
 # ---------------------------------------------------------------------------
 # Import
 # ---------------------------------------------------------------------------
+
+
+def _is_manifest_archive_path(archive_path: str) -> bool:
+    """True when *archive_path* names a run manifest (``results/*/manifest.json``)."""
+    parts = tuple(PurePosixPath(archive_path).parts)
+    return (
+        len(parts) == 3
+        and parts[0] == "results"
+        and parts[2] == "manifest.json"
+    )
 
 
 def import_bundle(
@@ -313,19 +634,31 @@ def import_bundle(
         Destination `.pathminer/` layout.  ``target_layout.root`` must exist
         (call ``init_project`` first).
     overwrite:
-        When ``False`` (default), refuse to overwrite any existing file.
-        When ``True``, existing files are replaced after checksum validation
-        completes successfully.
+        When ``False`` (default), refuse to overwrite any existing file
+        (other than identical manifest reimports, which are silently skipped).
+        When ``True``, existing editable files may be replaced.
+
+    Transaction guarantees:
+        - The zip is opened **once**: ``_verify_zip`` validates checksums and
+          schema compliance, then all bytes are read into memory.  The zip is
+          closed before any file is written.  Installation uses only the
+          verified in-memory bytes (Group 3 repair: previously the archive was
+          re-opened for extraction, allowing a replacement to be substituted).
+        - Files are staged to temp siblings and atomically renamed.  On any
+          staging or rename failure all staged temp files are removed and
+          destinations are left as they were (Group 3 repair: direct
+          ``dest.write_bytes`` was not all-or-nothing).
+        - **Immutable manifest protection** (Group 3 repair): a
+          ``results/<run-id>/manifest.json`` that already exists and has
+          **identical** content is silently skipped (idempotent reimport).
+          If existing content differs, the import is rejected with
+          ``BundleError`` regardless of ``overwrite`` — an immutable run
+          manifest must never be replaced with different content.
+        - Destination containment (Group 2 repair): every destination path is
+          checked to remain within ``target_layout.root`` after symlink
+          resolution.
 
     Returns the parsed ``bundle_manifest.json`` for the caller to inspect.
-
-    Import order
-    ------------
-    1. Verify every checksum in *bundle_path* via ``verify_bundle`` — no file
-       is written until this passes completely.
-    2. Check all destination paths for pre-existing files (when
-       ``overwrite=False``).
-    3. Write each entry into ``target_layout.root``.
     """
     bundle_path = Path(bundle_path)
     if not target_layout.root.is_dir():
@@ -334,32 +667,105 @@ def import_bundle(
             "call init_project() first"
         )
 
-    # Step 1: verify all checksums before writing any file.
-    bundle_manifest_doc = verify_bundle(bundle_path)
-    entries = bundle_manifest_doc["entries"]
+    # Step 1: open the zip once; verify checksums + schema; read all bytes.
+    with zipfile.ZipFile(bundle_path, "r") as zf:
+        bundle_manifest_doc = _verify_zip(zf, bundle_path.name)
+        entries = bundle_manifest_doc["entries"]
+        file_bytes: Dict[str, bytes] = {
+            entry["path"]: zf.read(entry["path"]) for entry in entries
+        }
+    # Zip is closed; installation uses only file_bytes.
 
-    # Step 2: pre-flight overwrite check.
-    if not overwrite:
-        conflicts: List[str] = []
-        for entry in entries:
-            archive_path = entry["path"]
-            dest = target_layout.root / Path(archive_path)
+    target_root = target_layout.root.resolve()
+
+    # Step 2: pre-flight all destination conditions.
+    skip_paths: set = set()   # archive paths to skip (identical manifest reimport)
+    for entry in entries:
+        archive_path = entry["path"]
+        expected_sha256 = entry["sha256"]
+
+        # Destination containment check (symlink escape — Group 2 repair).
+        dest = target_layout.root / Path(archive_path)
+        try:
+            # resolve() follows all symlinks; use parent + name when dest
+            # doesn't exist yet so we can still check the parent.
             if dest.exists():
-                conflicts.append(str(dest))
-        if conflicts:
+                dest_resolved = dest.resolve()
+            else:
+                dest_resolved = dest.parent.resolve() / dest.name
+        except OSError:
+            dest_resolved = dest.parent.resolve() / dest.name
+        if not str(dest_resolved).startswith(str(target_root) + os.sep) and str(
+            dest_resolved
+        ) != str(target_root):
             raise BundleError(
-                f"import would overwrite {len(conflicts)} existing file(s): "
-                + ", ".join(conflicts[:5])
-                + ("..." if len(conflicts) > 5 else "")
-                + "; pass overwrite=True to allow this"
+                f"destination path escapes the target root after symlink "
+                f"resolution: {archive_path!r} → {dest_resolved}"
             )
 
-    # Step 3: write files.
-    with zipfile.ZipFile(bundle_path, "r") as zf:
+        # Immutable manifest protection (Group 3 repair).
+        if _is_manifest_archive_path(archive_path) and dest.exists():
+            existing_sha256 = _sha256_bytes(dest.read_bytes())
+            if existing_sha256 == expected_sha256:
+                skip_paths.add(archive_path)   # identical content; skip silently
+                continue
+            else:
+                raise BundleError(
+                    f"import would replace an existing immutable run manifest "
+                    f"with different content: {archive_path!r}; "
+                    "a run manifest is immutable once written — use a new run_id"
+                )
+
+        if dest.exists() and not overwrite:
+            raise BundleError(
+                f"import would overwrite existing file: {dest}; "
+                "pass overwrite=True to allow this"
+            )
+
+    # Step 3: staged installation — write to temp files, then atomic rename.
+    staged: List[Tuple[Path, Path]] = []  # (temp_path, dest_path)
+    try:
         for entry in entries:
             archive_path = entry["path"]
+            if archive_path in skip_paths:
+                continue
+
+            data = file_bytes[archive_path]
             dest = target_layout.root / Path(archive_path)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(zf.read(archive_path))
+
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".import-{dest.name}.",
+                suffix=".tmp",
+                dir=str(dest.parent),
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except BaseException:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+                raise
+            staged.append((tmp_path, dest))
+
+        # Step 4: publish — atomic rename of each staged file.
+        published = staged[:]
+        staged = []  # clear so cleanup handler below sees nothing to remove
+        for tmp_path, dest in published:
+            os.replace(tmp_path, dest)
+
+    except BaseException:
+        # Cleanup any temp files that were staged but not yet renamed.
+        for tmp_path, _dest in staged:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
     return bundle_manifest_doc

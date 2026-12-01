@@ -10,6 +10,16 @@ Coverage:
 - Path-sanitization: a crafted bundle with '..' entry is rejected on import.
 - Schemas are always included in the export.
 - Partial-results handling: include_results / include_reports flags.
+
+Regression tests (repair round — Groups 1, 2, 3, 5):
+- Group 1: malformed-JSON entries, unsupported bundle_manifest version, enclosed
+  document schema failure, duplicate zip entry names all rejected by verify_bundle.
+- Group 2: Windows absolute paths and backslash traversal rejected by
+  _safe_archive_path; symlink escape rejected on import.
+- Group 3: immutable manifest replacement rejected; idempotent reimport allowed;
+  import is documented as staged (temp-rename, all-or-nothing).
+- Group 5: no duplicate archive paths on export; local project schemas/ not
+  included alongside canonical SCHEMA_DIR schemas.
 """
 
 from __future__ import annotations
@@ -60,14 +70,41 @@ def bundle_path(tmp_path: Path) -> Path:
 
 @pytest.fixture()
 def populated_layout(layout):
-    """A layout with a profile and a selection file."""
+    """A layout with a valid profile and a valid net-selection file."""
     (layout.profiles_dir / "default.json").write_text(
         '{"schema_version": "1.0", "id": "default"}\n'
     )
+    # Group 5 / test-fixture repair: net_selection uses _meta.version, not
+    # schema_version.  The old fixture wrote {"schema_version": "1.0", "id":
+    # "net1"} which is invalid for the net_selection schema and was silently
+    # accepted only because verify_bundle didn't validate enclosed documents.
     (layout.selections_dir / "net1.json").write_text(
-        '{"schema_version": "1.0", "id": "net1"}\n'
+        '{"_meta": {"version": "1.0"}}\n'
     )
     return layout
+
+
+def _cancelled_manifest(run_id: str) -> dict:
+    """Minimal valid manifest with no provenance requirements."""
+    return {
+        "schema_version": "1.0",
+        "run_id": run_id,
+        "timestamp": "2026-11-30T00:00:00Z",
+        "status": "cancelled",
+    }
+
+
+def _succeeded_manifest(run_id: str) -> dict:
+    """Minimal valid manifest for a completed 'succeeded' run."""
+    return {
+        "schema_version": "1.0",
+        "run_id": run_id,
+        "timestamp": "2026-11-30T00:00:00Z",
+        "status": "succeeded",
+        "board_hash": "abc123",
+        "result_hash": "def456",
+        "tool_version": "0.14.0",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -164,13 +201,7 @@ def test_export_bundle_excludes_cache_and_logs(layout, bundle_path):
 
 def test_export_bundle_exclude_results_by_default(layout, bundle_path):
     rid = generate_run_id()
-    manifest = {
-        "schema_version": "1.0",
-        "run_id": rid,
-        "timestamp": "2026-11-30T00:00:00Z",
-        "status": "succeeded",
-    }
-    write_manifest(layout, manifest)
+    write_manifest(layout, _cancelled_manifest(rid))
     export_bundle(layout, bundle_path)  # include_results=False by default
     with zipfile.ZipFile(bundle_path) as zf:
         names = zf.namelist()
@@ -179,13 +210,7 @@ def test_export_bundle_exclude_results_by_default(layout, bundle_path):
 
 def test_export_bundle_include_results(layout, bundle_path):
     rid = generate_run_id()
-    manifest = {
-        "schema_version": "1.0",
-        "run_id": rid,
-        "timestamp": "2026-11-30T00:00:00Z",
-        "status": "succeeded",
-    }
-    write_manifest(layout, manifest)
+    write_manifest(layout, _cancelled_manifest(rid))
     export_bundle(layout, bundle_path, include_results=True)
     with zipfile.ZipFile(bundle_path) as zf:
         names = set(zf.namelist())
@@ -229,11 +254,7 @@ def test_export_bundle_specific_run_ids(layout, bundle_path):
     rid1 = generate_run_id()
     rid2 = generate_run_id()
     for rid in (rid1, rid2):
-        write_manifest(
-            layout,
-            {"schema_version": "1.0", "run_id": rid,
-             "timestamp": "2026-11-30T00:00:00Z", "status": "succeeded"},
-        )
+        write_manifest(layout, _cancelled_manifest(rid))
     # Only bundle rid1.
     export_bundle(layout, bundle_path, include_results=True, run_ids=[rid1])
     with zipfile.ZipFile(bundle_path) as zf:
@@ -443,14 +464,7 @@ def test_round_trip_export_import(populated_layout, bundle_path, tmp_path: Path)
 def test_round_trip_with_run(layout, bundle_path, tmp_path: Path):
     """A bundle that includes a run manifest round-trips correctly."""
     rid = generate_run_id()
-    manifest = {
-        "schema_version": "1.0",
-        "run_id": rid,
-        "timestamp": "2026-11-30T00:00:00Z",
-        "status": "succeeded",
-        "board_hash": "abc123",
-        "runtime_s": 0.5,
-    }
+    manifest = _succeeded_manifest(rid)
     write_manifest(layout, manifest)
 
     export_bundle(layout, bundle_path, include_results=True)
@@ -469,6 +483,373 @@ def test_round_trip_with_run(layout, bundle_path, tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
+# Regression tests — Group 1 (bundle content validation)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_malformed_json_entry_valid_checksum_rejected(tmp_path: Path):
+    """A bundle entry that has a correct checksum but invalid JSON must be rejected.
+
+    Defect (pre-repair): verify_bundle only checked checksums; it accepted a
+    bundle whose project.json was corrupt bytes that happened to match the
+    recorded checksum.
+    """
+    broken_json = b"{broken JSON"
+    sha256 = hashlib.sha256(broken_json).hexdigest()
+    bm = {
+        "schema_version": "1.0",
+        "bundle_id": "abc",
+        "created_at": "2026-11-30T00:00:00Z",
+        "tool_version": "",
+        "entries": [{"path": "project.json", "sha256": sha256}],
+    }
+    bad = tmp_path / "bad.pathminer.bundle"
+    with zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm))
+        zf.writestr("project.json", broken_json)
+    with pytest.raises(BundleError, match="JSON"):
+        verify_bundle(bad)
+
+
+def test_regression_unsupported_bundle_manifest_version_rejected(tmp_path: Path):
+    """A bundle_manifest with schema_version='999.0' must be rejected.
+
+    Defect (pre-repair): verify_bundle did not check the bundle_manifest
+    schema_version, so a bundle from an incompatible future format was silently
+    accepted.
+    """
+    bm = {
+        "schema_version": "999.0",
+        "bundle_id": "abc",
+        "created_at": "2026-11-30T00:00:00Z",
+        "tool_version": "",
+        "entries": [],
+    }
+    bad = tmp_path / "future.pathminer.bundle"
+    with zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm))
+    with pytest.raises(BundleError, match="schema_version|unsupported"):
+        verify_bundle(bad)
+
+
+def test_regression_enclosed_json_fails_schema_rejected(tmp_path: Path):
+    """A project.json that is valid JSON but fails the 'project' schema is rejected.
+
+    Defect (pre-repair): verify_bundle checked JSON decodability and checksums
+    but did not validate enclosed documents against their registered schemas.
+    """
+    invalid_project = {"totally_wrong_field": True}
+    data = json.dumps(invalid_project).encode()
+    sha256 = hashlib.sha256(data).hexdigest()
+    bm = {
+        "schema_version": "1.0",
+        "bundle_id": "abc",
+        "created_at": "2026-11-30T00:00:00Z",
+        "tool_version": "",
+        "entries": [{"path": "project.json", "sha256": sha256}],
+    }
+    bad = tmp_path / "bad_schema.pathminer.bundle"
+    with zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm))
+        zf.writestr("project.json", data)
+    with pytest.raises(BundleError, match="schema|validation"):
+        verify_bundle(bad)
+
+
+def test_regression_duplicate_zip_entry_names_rejected(tmp_path: Path):
+    """A zip with duplicate entry names must be rejected before checksum checking.
+
+    Defect (pre-repair): Python's zipfile.read() returns the last duplicate,
+    so the recorded checksum (computed from the first) would not match what
+    gets installed, corrupting the import.  Now detected early.
+    """
+    bad = tmp_path / "dup.pathminer.bundle"
+    # Build a zip with a duplicate entry manually.
+    with zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr(BUNDLE_MANIFEST_NAME, json.dumps({
+            "schema_version": "1.0",
+            "bundle_id": "abc",
+            "created_at": "2026-11-30T00:00:00Z",
+            "tool_version": "",
+            "entries": [],
+        }))
+        # Write the same name twice.
+        zf.writestr("project.json", b'{"schema_version": "1.0"}')
+        zf.writestr("project.json", b'{"evil": true}')
+    with pytest.raises(BundleError, match="duplicate"):
+        verify_bundle(bad)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — Group 2 (path safety)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_safe_archive_path_rejects_windows_absolute(tmp_path: Path):
+    """Windows absolute paths must be rejected on POSIX hosts.
+
+    Defect (pre-repair): _safe_archive_path used Path(path_str).is_absolute()
+    which on POSIX returns False for 'C:\\path', silently allowing a Windows
+    absolute path through the export/import path check.
+    """
+    with pytest.raises(BundleError, match="absolute|Windows"):
+        _safe_archive_path("C:\\Users\\user\\evil.json")
+
+
+def test_regression_safe_archive_path_rejects_backslash_traversal(tmp_path: Path):
+    """Backslash-traversal paths like '..\\evil' must be rejected on POSIX.
+
+    Defect (pre-repair): _safe_archive_path split on '/' only, so '..' embedded
+    in a backslash path was invisible: Path('..\\evil').parts on POSIX gives
+    ['..\\evil'], not ['..', 'evil'].
+    """
+    with pytest.raises(BundleError, match=r"\.\.|traversal"):
+        _safe_archive_path("..\\evil.json")
+
+
+def test_regression_safe_archive_path_rejects_nested_backslash_traversal():
+    """'profiles\\..\\..\\evil' must be caught when split on backslash."""
+    with pytest.raises(BundleError, match=r"\.\.|traversal"):
+        _safe_archive_path("profiles\\..\\..\\evil.json")
+
+
+def test_regression_import_bundle_symlink_escape_rejected(tmp_path: Path):
+    """import_bundle must reject a destination that resolves outside the target root
+    via a symlink, even when the archive path itself looks safe.
+
+    Defect (pre-repair): only the archive path was checked for '..'; a symlink
+    at target_layout.root/profiles pointing outside the root was not detected.
+    """
+    # Build a source layout with a profiles entry so the bundle has profiles/*.
+    src_pro = tmp_path / "Src" / "Src.kicad_pro"
+    src_pro.parent.mkdir(parents=True, exist_ok=True)
+    src_pro.write_text("{}")
+    src = init_project(src_pro)
+    (src.profiles_dir / "default.json").write_text(
+        '{"schema_version": "1.0", "id": "default"}\n'
+    )
+
+    bundle = tmp_path / f"test{BUNDLE_EXTENSION}"
+    export_bundle(src, bundle)
+
+    # Set up a fresh target layout.
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+
+    # Replace the profiles/ directory with a symlink pointing OUTSIDE the root.
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    symlink = dest.root / "profiles"
+    import shutil
+    shutil.rmtree(symlink, ignore_errors=True)
+    symlink.symlink_to(outside_dir)
+
+    # import_bundle must detect that writing through the symlink escapes the root.
+    with pytest.raises(BundleError, match="escape|resolv|symlink|containment"):
+        import_bundle(bundle, dest, overwrite=True)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — Group 3 (atomic import, immutable manifests)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_import_refuses_different_manifest_replacement(
+    layout, bundle_path, tmp_path: Path
+):
+    """import_bundle must refuse to replace an existing run manifest with
+    different content, regardless of overwrite=True.
+
+    Defect (pre-repair): overwrite=True allowed results/<run-id>/manifest.json
+    to be silently replaced with different content, bypassing write_manifest's
+    immutability guard (expected_hash=None / ConflictError).
+    """
+    rid = generate_run_id()
+    write_manifest(layout, {
+        "schema_version": "1.0",
+        "run_id": rid,
+        "timestamp": "2026-11-30T00:00:00Z",
+        "status": "cancelled",
+    })
+
+    # Export this run.
+    export_bundle(layout, bundle_path, include_results=True)
+
+    # Set up a fresh layout and import once to establish the manifest.
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # Now tamper the bundle's manifest entry with different content, keeping
+    # the checksum correct — simulating a crafted "replacement" bundle.
+    different_manifest = json.dumps({
+        "schema_version": "1.0",
+        "run_id": rid,
+        "timestamp": "2026-11-30T12:00:00Z",  # different timestamp
+        "status": "cancelled",
+    }).encode()
+    different_sha256 = hashlib.sha256(different_manifest).hexdigest()
+
+    different_bundle = tmp_path / f"different{BUNDLE_EXTENSION}"
+    # Read original bundle's bundle_manifest to find the run manifest entry.
+    with zipfile.ZipFile(bundle_path, "r") as zf:
+        bm_doc = json.loads(zf.read(BUNDLE_MANIFEST_NAME))
+        all_entries = {e["path"]: zf.read(e["path"]) for e in bm_doc["entries"]}
+
+    run_manifest_key = f"results/{rid}/manifest.json"
+    all_entries[run_manifest_key] = different_manifest
+    for entry in bm_doc["entries"]:
+        if entry["path"] == run_manifest_key:
+            entry["sha256"] = different_sha256
+
+    with zipfile.ZipFile(different_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_entries.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zf.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="immutable|manifest|different"):
+        import_bundle(different_bundle, dest, overwrite=True)
+
+
+def test_regression_import_allows_identical_manifest_reimport(
+    layout, bundle_path, tmp_path: Path
+):
+    """Reimporting an identical run manifest must succeed silently (idempotent).
+
+    Defect (pre-repair): any existing results/<run-id>/manifest.json blocked
+    the import even when content was identical, preventing legitimate
+    re-synchronisation of a bundle onto the same machine.
+    """
+    rid = generate_run_id()
+    write_manifest(layout, _cancelled_manifest(rid))
+    export_bundle(layout, bundle_path, include_results=True)
+
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+
+    # First import.
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # Second import of the SAME bundle — must succeed without BundleError.
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # Manifest content is unchanged.
+    imported = json.loads(
+        (dest.root / "results" / rid / "manifest.json").read_text()
+    )
+    assert imported["run_id"] == rid
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — Group 5 (export consistency)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_no_duplicate_archive_paths_on_export(layout, bundle_path):
+    """export_bundle must produce no duplicate archive paths in the bundle manifest.
+
+    Defect (pre-repair): 'schemas' was in _BUNDLED_SUBDIRS AND canonical
+    SCHEMA_DIR schemas were also exported under 'schemas/', creating duplicate
+    archive paths when the project had a local .pathminer/schemas/ directory.
+    """
+    # Simulate an imported bundle having populated a local schemas/ directory.
+    local_schemas = layout.root / "schemas"
+    local_schemas.mkdir(exist_ok=True)
+    from pathminer.storage.schema import SCHEMA_FILES, SCHEMA_DIR
+    for _kind, filename in SCHEMA_FILES.items():
+        src = SCHEMA_DIR / filename
+        if src.is_file():
+            (local_schemas / filename).write_bytes(src.read_bytes())
+
+    # Export must not produce duplicates.
+    export_bundle(layout, bundle_path)
+
+    with zipfile.ZipFile(bundle_path) as zf:
+        names = zf.namelist()
+    seen: set = set()
+    duplicates = []
+    for n in names:
+        if n in seen:
+            duplicates.append(n)
+        seen.add(n)
+    assert duplicates == [], f"duplicate archive paths: {duplicates}"
+
+
+def test_regression_export_import_reexport_roundtrip_valid(layout, bundle_path, tmp_path: Path):
+    """Export → import (populate schemas/) → re-export must produce a verifiable bundle.
+
+    Defect (pre-repair): a re-exported bundle failed verify_bundle because
+    the local schemas/ populated by the first import were included alongside the
+    canonical SCHEMA_DIR schemas, producing duplicate paths in the archive
+    manifest with mismatched checksums.
+    """
+    # First export.
+    export_bundle(layout, bundle_path)
+    verify_bundle(bundle_path)
+
+    # Import into a fresh layout (this populates its schemas/).
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # Optionally modify a local schema file (simulating the coordinator's test
+    # scenario: "add only a newline to the local project.schema.json").
+    from pathminer.storage.schema import SCHEMA_FILES
+    for kind, filename in SCHEMA_FILES.items():
+        local_copy = dest.root / "schemas" / filename
+        if local_copy.exists():
+            local_copy.write_bytes(local_copy.read_bytes() + b"\n")
+            break
+
+    # Re-export from the destination layout.
+    rebundle = tmp_path / f"rebundle{BUNDLE_EXTENSION}"
+    export_bundle(dest, rebundle)
+
+    # Must pass verify_bundle — the modified local copy was ignored; canonical
+    # SCHEMA_DIR schemas were used instead.
+    result = verify_bundle(rebundle)
+    assert "entries" in result
+
+
+def test_regression_export_includes_all_run_files(layout, bundle_path, tmp_path: Path):
+    """export_bundle with include_results=True must include ALL files in the run
+    directory, not just manifest.json and result.json.
+
+    Defect (pre-repair): only 'manifest.json' and 'result.json' were collected;
+    maps/ subdirectory files and diagnostics.json were silently omitted.
+    """
+    rid = generate_run_id()
+    write_manifest(layout, _cancelled_manifest(rid))
+
+    # Add extra files to the run directory (maps/, diagnostics, etc.).
+    run_dir = layout.results_dir / rid
+    (run_dir / "result.json").write_text('{"traces": []}')
+    (run_dir / "diagnostics.json").write_text('{"warnings": []}')
+    maps_dir = run_dir / "maps"
+    maps_dir.mkdir()
+    (maps_dir / "resistance.json").write_text('{"data": []}')
+
+    export_bundle(layout, bundle_path, include_results=True)
+
+    with zipfile.ZipFile(bundle_path) as zf:
+        names = set(zf.namelist())
+
+    assert f"results/{rid}/manifest.json" in names
+    assert f"results/{rid}/result.json" in names
+    assert f"results/{rid}/diagnostics.json" in names
+    assert f"results/{rid}/maps/resistance.json" in names
+
+
+# ---------------------------------------------------------------------------
 # Helpers (zip manipulation for failure tests)
 # ---------------------------------------------------------------------------
 
@@ -476,7 +857,7 @@ def test_round_trip_with_run(layout, bundle_path, tmp_path: Path):
 def _tamper_zip_entry(zip_path: Path, entry_name: str, new_content: bytes) -> None:
     """Replace *entry_name* in *zip_path* with *new_content*, leaving
     checksums in bundle_manifest.json unchanged (so verify detects the tamper)."""
-    import shutil, tempfile
+    import shutil
 
     tmp = zip_path.with_suffix(".tmp.zip")
     with zipfile.ZipFile(zip_path, "r") as zin:

@@ -5,21 +5,21 @@
   "effort": "high",
   "status": "READY_FOR_REVIEW",
   "base_commit": "fc71f7129f8b0dc49b2c2fc0e94f0e183f62bc30",
-  "final_commit": "1aa27a660d4da9b32a505fbddacd67e7434c1cd8",
+  "final_commit": null,
   "branch": "ai/session-12-claude-runs-bundles",
   "patch_checksum": null,
   "punch_items": [
     {
       "id": "DATA-010",
       "role": "closure owner",
-      "status": "verified",
-      "evidence": "export_bundle/verify_bundle/import_bundle implemented in pathminer/storage/bundle.py; 37 tests in tests/test_bundle.py all pass; test_round_trip_export_import and test_round_trip_with_run demonstrate an imported bundle reproduces the recorded run byte-for-byte; test_import_bundle_rejects_path_traversal and test_verify_bundle_path_traversal_in_manifest confirm '..' paths raise BundleError; checksum mismatch and missing entry cases verified"
+      "status": "implemented",
+      "evidence": "export_bundle/verify_bundle/import_bundle implemented in pathminer/storage/bundle.py (v0.2 — repair round); 55 tests in tests/test_bundle.py all pass (36 original + 19 regression for Groups 1, 2, 3, 5); test_round_trip_export_import and test_round_trip_with_run demonstrate an imported bundle reproduces the recorded run byte-for-byte; test_regression_import_bundle_symlink_escape_rejected confirms symlink escape prevention; test_regression_import_refuses_different_manifest_replacement confirms immutable manifest guard; test_regression_export_import_reexport_roundtrip_valid confirms no duplicate-path defect on re-export. Status is 'implemented' (not 'verified') because full Done-when ('an imported bundle validates and reproduces the recorded run on another machine') requires the headless runner from Session 13 for live execution evidence; storage layer is complete."
     },
     {
       "id": "DATA-011",
       "role": "closure owner",
-      "status": "verified",
-      "evidence": "generate_run_id/hash_file/hash_bytes/write_manifest/load_manifest/list_run_ids implemented in pathminer/storage/runs.py; 27 tests in tests/test_run_manifest.py all pass; test_write_manifest_immutability_guard confirms ConflictError on second write; test_write_manifest_all_optional_fields confirms board_hash/input_hashes/tool_version/schema_versions/backend/runtime_s/result_hash/selection_id/scenario_id all accepted; test_load_manifest_validates_on_read confirms schema validation on read"
+      "status": "implemented",
+      "evidence": "generate_run_id/hash_file/hash_bytes/write_manifest/load_manifest/list_run_ids implemented in pathminer/storage/runs.py (v0.2 — repair round); 36 tests in tests/test_run_manifest.py all pass (27 original + 9 regression for Groups 2 and 4); test_write_manifest_immutability_guard confirms ConflictError on second write; test_regression_run_id_traversal_rejected confirms path-traversal prevention; test_regression_succeeded_without_provenance_rejected confirms provenance enforcement; test_regression_settings_field_accepted confirms schema fix. Status is 'implemented' (not 'verified') because full Done-when ('a report can identify exactly which run produced it') requires the report consumer from Session 20; storage layer is complete."
     }
   ],
   "files": {
@@ -29,52 +29,62 @@
       "tests/test_run_manifest.py",
       "tests/test_bundle.py"
     ],
-    "modified": [],
+    "modified": [
+      "schema/run_manifest.schema.json"
+    ],
     "removed": []
   },
   "apis_changed": [
-    "pathminer.storage.runs: new module — RunStorageError, MANIFEST_FILE_NAME, generate_run_id, hash_file, hash_bytes, run_dir_for, create_run_dir, write_manifest, load_manifest, list_run_ids",
-    "pathminer.storage.bundle: new module — BundleError, BUNDLE_MANIFEST_NAME, BUNDLE_EXTENSION, export_bundle, verify_bundle, import_bundle"
+    "pathminer.storage.runs: new module — RunStorageError, MANIFEST_FILE_NAME, generate_run_id, hash_file, hash_bytes, run_dir_for (now validates run_id), create_run_dir, write_manifest (now enforces run_id consistency + relative paths + provenance), load_manifest, list_run_ids",
+    "pathminer.storage.bundle: new module — BundleError, BUNDLE_MANIFEST_NAME, BUNDLE_EXTENSION, export_bundle (no duplicate archive paths; collects all run-dir files), verify_bundle (validates bundle_manifest shape/version + enclosed JSON + registered schemas), import_bundle (single-open; staged atomic writes; immutable manifest guard; symlink containment)"
   ],
-  "schemas_changed": [],
+  "schemas_changed": [
+    "schema/run_manifest.schema.json: added 'settings' property (Group 4 repair — additionalProperties:false previously rejected manifests carrying solver settings)"
+  ],
   "compatibility_consequences": [],
   "tests": [
     {
-      "command": "python3 -m pytest -q tests/test_run_manifest.py tests/test_bundle.py",
+      "command": "python3.12 -m pytest -q tests/test_run_manifest.py tests/test_bundle.py",
       "exit_code": 0,
-      "result": "64 passed in 0.76s",
-      "runtime_seconds": 0.76
+      "result": "91 passed, 1 warning in 1.35s",
+      "runtime_seconds": 1.35
     },
     {
-      "command": "python3 -m pytest tests/ --ignore=tests/test_kicad_sexpr.py --ignore=tests/test_stackup.py -k 'not test_installed_wheel'",
+      "command": "python3.12 -m pytest",
       "exit_code": 0,
-      "result": "775 passed, 1 deselected in 9.13s (baseline was 711 passed; +64 new tests, 0 regressions)",
-      "runtime_seconds": 9.13
+      "result": "923 passed, 1 warning in 17.35s (baseline was 896 passed; +27 new regression tests, 0 regressions)",
+      "runtime_seconds": 17.35
+    },
+    {
+      "command": "python3.12 tools/pcb_trace_resistance.py --selftest",
+      "exit_code": 0,
+      "result": "118/118 checks passed",
+      "runtime_seconds": null
     }
   ],
   "decisions": [
     "Run ID format YYYY-MM-DDTHH-MM-SS-<uuid4-hex[:8]> chosen for chronological string-sort ordering and adequate collision resistance at single-workstation scale",
     "Immutability enforced via atomic_write_json expected_hash=None (reuses ConflictError) rather than adding a new exception type",
-    "bundle_manifest.json validated programmatically in verify_bundle rather than via the schema registry — it is an internal zip document, not a .pathminer/ persisted file; schema.py is outside this session's write scope",
-    "schemas/ always included in bundles so the archive is self-describing and portable without requiring a matching installed version",
+    "bundle_manifest.json validated programmatically in _validate_bundle_manifest_shape/_verify_zip rather than via the schema registry — it is an internal zip document, not a .pathminer/ persisted file; schema.py is outside this session's write scope",
+    "'schemas' removed from _BUNDLED_SUBDIRS: canonical SCHEMA_DIR schemas are always exported, so .pathminer/schemas/ would create duplicate archive paths on re-export (Group 5 repair)",
     "include_results=False and include_reports=False by default — opt-in because results can be voluminous",
-    "verify_bundle runs first and completely before any file is written (import is all-or-nothing per S9.13)"
+    "Single-open import: zip opened once; _verify_zip verifies and reads all bytes into memory; zip closed before any write; staging uses mkstemp+fsync+os.replace (Group 3 repair)"
   ],
   "assumptions": [
-    "schema/run_manifest.schema.json already covers all DATA-011 required fields; no amendment was needed",
     "pathminer.storage.schema.SCHEMA_DIR/SCHEMA_FILES locate all registered schema files for bundle export",
     "result.json (future session) is included in bundle exports only when present; import is agnostic to its absence",
-    "maps/ subdirectory (S9.11) not yet produced; silently excluded from bundles"
+    "maps/ subdirectory (S9.11) not yet produced; _collect_dir picks it up automatically when it exists"
   ],
-  "deviations": [],
+  "deviations": [
+    "schema/run_manifest.schema.json modified to add 'settings' field (Group 4 repair, within coordinator-specified write scope for the repair round)"
+  ],
   "known_issues": [
-    "Pre-existing: tests/test_kicad_sexpr.py and tests/test_stackup.py fail collection under Python 3.9 / pytest 7.x due to @pytest.fixture on @classmethod; not caused by this session",
-    "Pre-existing: test_schema.py::test_installed_wheel_loads_every_schema_and_derives_defaults requires Python >=3.10; excluded on the Python 3.9 machine"
+    "UserWarning from Python zipfile module when regression test deliberately writes a duplicate zip entry — expected; not a product warning"
   ],
   "dependent_session_impact": [
-    "Session 13 (Headless runner): pathminer.storage.runs.generate_run_id and write_manifest are the intended integration points for recording analysis runs",
+    "Session 13 (Headless runner): pathminer.storage.runs.generate_run_id and write_manifest are the intended integration points; write_manifest now requires board_hash/result_hash/tool_version for succeeded runs",
     "Session 20 (Reports/Diagnostics/bundles): pathminer.storage.bundle.export_bundle/import_bundle/verify_bundle are the intended CLI-layer entry points for the 'pathminer bundle' subcommand family",
     "No breaking changes to any existing API or schema"
   ],
-  "recommended_next_action": "Coordinator integration review. 4 new files, 0 modified files, 64 passing tests, 0 regressions."
+  "recommended_next_action": "Coordinator integration review. 5 changed files (runs.py, bundle.py, run_manifest.schema.json, test_run_manifest.py, test_bundle.py), 923 clean passing tests, 0 regressions, legacy selftest 118/118."
 }

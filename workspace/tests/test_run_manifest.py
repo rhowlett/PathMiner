@@ -9,6 +9,12 @@ Coverage:
 - load_manifest: accepts run-dir or manifest-file path.
 - list_run_ids: returns only dirs with manifest.json, sorted.
 - Failure cases: missing run_id, invalid manifest schema fields.
+
+Regression tests (repair round — Groups 2 & 4):
+- Group 2: run_id traversal, absolute, separator injection rejected.
+- Group 4: run_id kwarg/field mismatch; absolute board_path/input_hash keys;
+  succeeded/failed manifests missing required provenance fields; settings field
+  accepted without schema rejection.
 """
 
 from __future__ import annotations
@@ -56,11 +62,28 @@ def layout(kicad_pro: Path):
 
 
 def _minimal_manifest(run_id: str) -> dict:
+    # Uses "cancelled" because that status has no extra provenance requirements.
+    # (Group 4 repair: "succeeded" now requires board_hash, result_hash, tool_version;
+    #  "failed" requires board_hash, tool_version.  Using "cancelled" keeps helper
+    #  fixtures minimal and unambiguous.)
+    return {
+        "schema_version": "1.0",
+        "run_id": run_id,
+        "timestamp": "2026-11-30T00:00:00Z",
+        "status": "cancelled",
+    }
+
+
+def _succeeded_manifest(run_id: str) -> dict:
+    """Minimal valid manifest for a completed 'succeeded' run."""
     return {
         "schema_version": "1.0",
         "run_id": run_id,
         "timestamp": "2026-11-30T00:00:00Z",
         "status": "succeeded",
+        "board_hash": "abc123",
+        "result_hash": "def456",
+        "tool_version": "0.14.0",
     }
 
 
@@ -187,7 +210,7 @@ def test_write_manifest_explicit_run_id_override(layout):
         "schema_version": "1.0",
         "run_id": rid,
         "timestamp": "2026-11-30T00:00:00Z",
-        "status": "failed",
+        "status": "cancelled",
     }
     path = write_manifest(layout, manifest, run_id=rid)
     assert path.is_file()
@@ -206,7 +229,7 @@ def test_write_manifest_missing_run_id_raises(layout):
     manifest = {
         "schema_version": "1.0",
         "timestamp": "2026-11-30T00:00:00Z",
-        "status": "succeeded",
+        "status": "cancelled",
         # run_id intentionally omitted
     }
     with pytest.raises(RunStorageError, match="run_id"):
@@ -260,7 +283,7 @@ def test_load_manifest_from_run_dir(layout):
     write_manifest(layout, manifest)
     loaded = load_manifest(run_dir_for(layout, rid))
     assert loaded["run_id"] == rid
-    assert loaded["status"] == "succeeded"
+    assert loaded["status"] == "cancelled"
 
 
 def test_load_manifest_from_manifest_file(layout):
@@ -301,7 +324,6 @@ def test_list_run_ids_sorted(layout):
     ids = []
     # Write three runs with controlled timestamps via _now override.
     for day in (3, 1, 2):
-        dt = datetime(2026, 11, day, 0, 0, 0, tzinfo=timezone.utc)
         rid = f"2026-11-0{day}T00-00-00-{day:08x}"
         # Create the dir and manifest manually so the ID is predictable.
         run_dir = layout.results_dir / rid
@@ -339,3 +361,204 @@ def test_list_run_ids_no_results_dir(tmp_path: Path):
 
     shutil.rmtree(layout.results_dir)
     assert list_run_ids(layout) == []
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — Group 2 (run_id path safety)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_run_id_traversal_rejected(layout):
+    """'../../evil' as a run_id must be rejected BEFORE any directory is created.
+
+    Defect (pre-repair): run_dir_for joined the traversal string directly onto
+    results_dir with no validation, allowing a crafted run_id to escape the
+    .pathminer/results/ subtree.
+    """
+    evil_id = "../../escaped"
+    with pytest.raises(RunStorageError, match="separator"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": evil_id,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "cancelled",
+        })
+    # Verify no run directory was created for the traversal id.
+    assert not (layout.results_dir / evil_id.replace("/", "_")).exists()
+
+
+def test_regression_run_id_with_slash_rejected(layout):
+    """A run_id containing a forward slash is a path traversal and must be rejected."""
+    with pytest.raises(RunStorageError, match="separator"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": "good/evil",
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "cancelled",
+        })
+
+
+def test_regression_run_id_with_backslash_rejected(layout):
+    """A run_id containing a backslash (Windows separator) must be rejected."""
+    with pytest.raises(RunStorageError, match="separator"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": "good\\evil",
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "cancelled",
+        })
+
+
+def test_regression_run_id_empty_rejected(layout):
+    """An empty run_id must be rejected."""
+    with pytest.raises(RunStorageError, match="run_id"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": "",
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "cancelled",
+        })
+
+
+def test_regression_run_id_dotdot_rejected(layout):
+    """The literal '..' run_id must be rejected as a traversal component."""
+    with pytest.raises(RunStorageError, match="traversal"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": "..",
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "cancelled",
+        })
+
+
+def test_regression_run_dir_for_validates_run_id(layout):
+    """run_dir_for must validate the run_id before computing the path."""
+    with pytest.raises(RunStorageError):
+        run_dir_for(layout, "../escape")
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — Group 4 (run identity / metadata)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_run_id_kwarg_mismatch_rejected(layout):
+    """If run_id kwarg differs from manifest['run_id'], write_manifest must raise.
+
+    Defect (pre-repair): the kwarg was used as the directory name but the
+    manifest field was stored verbatim — a file for run_id='A' could contain
+    run_id='B', permanently corrupting the association.
+    """
+    rid_a = generate_run_id()
+    rid_b = generate_run_id()
+    with pytest.raises(RunStorageError, match="match"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid_b,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "cancelled",
+        }, run_id=rid_a)
+
+
+def test_regression_absolute_board_path_rejected(layout):
+    """An absolute board_path must be rejected (machine-specific, breaks portability).
+
+    Defect (pre-repair): absolute board paths were silently stored in the
+    manifest, breaking bundle portability on another machine.
+    """
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match="absolute"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "cancelled",
+            "board_path": "/home/user/boards/MyBoard.kicad_pcb",
+        })
+
+
+def test_regression_windows_absolute_board_path_rejected(layout):
+    """A Windows-style absolute board_path must also be rejected on POSIX."""
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match="absolute"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "cancelled",
+            "board_path": "C:\\Users\\user\\boards\\MyBoard.kicad_pcb",
+        })
+
+
+def test_regression_absolute_input_hash_key_rejected(layout):
+    """An absolute path as an input_hashes key must be rejected.
+
+    Defect (pre-repair): absolute keys were stored verbatim, making the
+    manifest non-portable and preventing reproducibility checks.
+    """
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match="absolute"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "cancelled",
+            "input_hashes": {"/home/user/profiles/default.json": "abc123"},
+        })
+
+
+def test_regression_succeeded_without_provenance_rejected(layout):
+    """A 'succeeded' manifest missing board_hash, result_hash, tool_version must
+    be rejected.
+
+    Defect (pre-repair): a minimal four-field manifest was accepted for status
+    'succeeded', leaving DATA-011 Done-when undemonstrable — no report could
+    identify which run produced it.
+    """
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match="board_hash|result_hash|tool_version"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "succeeded",
+        })
+
+
+def test_regression_failed_without_provenance_rejected(layout):
+    """A 'failed' manifest missing board_hash, tool_version must be rejected."""
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match="board_hash|tool_version"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "failed",
+        })
+
+
+def test_regression_succeeded_with_provenance_accepted(layout):
+    """A 'succeeded' manifest WITH all required provenance fields must be accepted."""
+    rid = generate_run_id()
+    path = write_manifest(layout, _succeeded_manifest(rid))
+    assert path.is_file()
+
+
+def test_regression_settings_field_accepted(layout):
+    """The 'settings' field must be accepted without schema rejection.
+
+    Defect (pre-repair): the run_manifest schema had additionalProperties:false
+    without 'settings' in its properties, so any manifest carrying settings was
+    rejected by validate_document.
+    """
+    rid = generate_run_id()
+    path = write_manifest(layout, {
+        "schema_version": "1.0",
+        "run_id": rid,
+        "timestamp": "2026-11-30T00:00:00Z",
+        "status": "cancelled",
+        "settings": {"max_iterations": 100, "tolerance": 0.001},
+    })
+    assert path.is_file()
+    loaded = load_manifest(path)
+    assert loaded["settings"]["max_iterations"] == 100
