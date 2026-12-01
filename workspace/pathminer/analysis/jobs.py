@@ -149,6 +149,7 @@ class Job:
         self._cancellation = cancellation or Cancellation()
         self._lock = threading.Lock()
         self._state = JobState(job_id=job_id, scenario=scenario)  # PENDING
+        self._observer_errors: list = []
 
     # -- observation ---------------------------------------------------------
 
@@ -161,16 +162,45 @@ class Job:
     def cancellation(self) -> Cancellation:
         return self._cancellation
 
+    @property
+    def observer_errors(self) -> tuple:
+        """Messages for any exceptions the observer raised, in order.
+
+        Observer callbacks are side-channels: a raising observer is isolated so
+        it can never corrupt or strand the job's state machine. Its error is
+        recorded here instead of propagating out of :meth:`run`.
+        """
+        return tuple(self._observer_errors)
+
     def cancel(self) -> None:
         """Request cancellation; honoured at the next progress checkpoint, or
         before the run starts."""
         self._cancellation.cancel()
 
-    def _set(self, new_state: JobState) -> JobState:
+    def _write(self, new_state: JobState) -> JobState:
+        """Assign the new state under the lock (no notification)."""
         with self._lock:
             self._state = new_state
-        if self._observer is not None:
-            self._observer(new_state)
+        return new_state
+
+    def _notify(self, state: JobState) -> None:
+        """Notify the observer OUTSIDE the state lock, isolating its failures.
+
+        Kept out of the lock so an observer may read ``state`` or call
+        :meth:`cancel` without deadlocking; wrapped so an observer exception
+        never propagates into the state machine (coordinator group 2).
+        """
+        observer = self._observer
+        if observer is None:
+            return
+        try:
+            observer(state)
+        except Exception as exc:  # noqa: BLE001 — observers must not strand a job
+            self._observer_errors.append(f"{type(exc).__name__}: {exc}")
+
+    def _set(self, new_state: JobState) -> JobState:
+        self._write(new_state)
+        self._notify(new_state)
         return new_state
 
     def _report(self, fraction: float, message: str) -> None:
@@ -190,20 +220,35 @@ class Job:
         - any other exception, a non-``AnalysisResult`` return, or a result for
           the wrong scenario → ``FAILED`` with a message;
         - otherwise → ``SUCCEEDED`` with the result.
+
+        The ``PENDING → RUNNING`` claim is atomic under the state lock, so two
+        concurrent callers cannot both execute the work: the loser sees a
+        non-``PENDING`` state and raises :class:`JobError` (coordinator group 2).
+        Observer failures are isolated (see :attr:`observer_errors`) and never
+        strand the job.
         """
-        current = self.state
-        if current.is_terminal:
-            raise JobError(f"cannot run a terminal job ({current.status.value})")
-        if current.status is not JobStatus.PENDING:
-            raise JobError(f"job is already {current.status.value}")
+        # Atomically claim the job: read PENDING and publish RUNNING (or
+        # CANCELLED) under one lock, so exactly one caller runs the work.
+        with self._lock:
+            current = self._state
+            if current.is_terminal:
+                raise JobError(f"cannot run a terminal job ({current.status.value})")
+            if current.status is not JobStatus.PENDING:
+                raise JobError(f"job is already {current.status.value}")
+            if self._cancellation.cancelled:
+                claimed = current.advance(
+                    JobStatus.CANCELLED, message="cancelled before start")
+                pre_cancelled = True
+            else:
+                claimed = current.advance(
+                    JobStatus.RUNNING, progress=0.0, message="started")
+                pre_cancelled = False
+            self._state = claimed
+        self._notify(claimed)                       # observer outside the lock
+        if pre_cancelled:
+            return claimed
 
-        if self._cancellation.cancelled:
-            return self._set(current.advance(
-                JobStatus.CANCELLED, message="cancelled before start"))
-
-        self._set(current.advance(JobStatus.RUNNING, progress=0.0, message="started"))
         progress = Progress(self._cancellation, self._report)
-
         try:
             result = self._work(self.state.scenario, progress)
         except JobCancelled:

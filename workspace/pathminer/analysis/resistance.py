@@ -57,6 +57,7 @@ I/O. NumPy/SciPy stay optional accelerators (ADR-003 pure-Python fallback).
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from dataclasses import dataclass
 from typing import (
@@ -94,6 +95,7 @@ __all__ = [
     "FactorizedNetwork",
     "FactorizationCache",
     "PairResistance",
+    "network_fingerprint",
     "effective_model_key",
     "resistance_result",
     "make_resistance_analysis",
@@ -220,17 +222,41 @@ class FactorizedNetwork:
         name: str = "",
     ) -> None:
         if isinstance(network, ResistorNetwork):
+            # Snapshot BOTH the edges (already collapsed through the merges) and
+            # the equipotential canonicalization at construction time, so this
+            # object is a coherent IMMUTABLE snapshot. A live bound
+            # ``network.canonical`` would let a later ``network.merge(...)`` change
+            # this object's answers and mix snapshot edges with new node identity
+            # (Session 13 repair, coordinator group 1). The snapshot covers every
+            # key a caller could legitimately address: pre-merge edge endpoints,
+            # terminal node keys, and the post-merge canonical keys themselves.
             self._edges: List[Tuple[Hashable, Hashable, float]] = network.edge_list()
-            self._canonical: Callable[[Hashable], Hashable] = network.canonical
             self.terminals: Dict[str, Hashable] = dict(network.terminals)
+            canon: Dict[Hashable, Hashable] = {}
+            for e in network.edges:
+                canon.setdefault(e.u, network.canonical(e.u))
+                canon.setdefault(e.v, network.canonical(e.v))
+            for node in self.terminals.values():
+                canon.setdefault(node, network.canonical(node))
+            for u, v, _r in self._edges:
+                canon.setdefault(u, u)
+                canon.setdefault(v, v)
+            self._canon: Dict[Hashable, Hashable] = canon
+            self._canonical: Callable[[Hashable], Hashable] = \
+                lambda n: self._canon.get(n, n)
             self.notes: List[str] = list(network.notes)
             self.name = name or network.name
         else:
             self._edges = [(u, v, float(r)) for (u, v, r) in network]
-            self._canonical = lambda n: n
+            self._canon = {}
+            self._canonical = lambda n: self._canon.get(n, n)
             self.terminals = {}
             self.notes = []
             self.name = name
+        # A deterministic fingerprint of this snapshot's topology AND edge values,
+        # so a caller (or the cache) can detect when a rebuild represents the same
+        # electrical inputs (S8.18 reuse condition).
+        self.fingerprint = network_fingerprint(self._edges)
         self.backend = backend
         self.dense_limit = dense_limit
         self._factors: Dict[Hashable, Dict[str, Any]] = {}
@@ -424,35 +450,95 @@ class FactorizedNetwork:
 
 # ---------------------------------------------------------------------------
 # Factorization cache keyed by the effective model
+#
+# Cache-validity contract (S8.18): a factorization may be reused ONLY when the
+# topology AND every edge value are unchanged. A key of net/model/pitch alone is
+# not sufficient — the same net can be rebuilt from a different board, different
+# per-pair/zone overrides, or edited copper, all under the same net name, model,
+# and pitch. The key therefore also carries an immutable *revision*: a token the
+# caller supplies that changes whenever any electrical input that affects the
+# graph changes (board identity/hash, resolved overrides, graph-affecting
+# settings). A caller that holds no such token can derive one from the built
+# network with :func:`network_fingerprint`. A changed revision is a cache miss
+# and rebuilds; an unchanged revision reuses (reuse for unchanged inputs is
+# preserved, never disabled).
 # ---------------------------------------------------------------------------
 
 
+def network_fingerprint(network: Any) -> str:
+    """A deterministic fingerprint of a network's topology *and* edge values.
+
+    Accepts a :class:`~pathminer.core.network.ResistorNetwork` (its
+    equipotential-collapsed ``edge_list`` is used) or a raw ``[(u, v, r), ...]``
+    edge list, and returns a stable hex digest that is independent of edge
+    insertion order and of each edge's endpoint order, but changes when any
+    resistance changes or an edge is added/removed. Suitable as the *revision*
+    component of an :func:`effective_model_key` when the caller has no cheaper
+    immutable token for the electrical inputs. Pure — no I/O.
+    """
+    if isinstance(network, ResistorNetwork):
+        edges = network.edge_list()
+    else:
+        edges = [(u, v, float(r)) for (u, v, r) in network]
+    canon_edges = sorted(
+        (tuple(sorted((repr(u), repr(v)))), repr(float(r))) for u, v, r in edges
+    )
+    digest = hashlib.sha256()
+    for (end_a, end_b), value in canon_edges:
+        digest.update(end_a.encode("utf-8")); digest.update(b"\x1f")
+        digest.update(end_b.encode("utf-8")); digest.update(b"\x1f")
+        digest.update(value.encode("utf-8")); digest.update(b"\x1e")
+    return digest.hexdigest()
+
+
 def effective_model_key(
-    net_name: str, choice: Any, *, pitch: Optional[float] = None
-) -> Tuple[str, str, Optional[float]]:
+    net_name: str, choice: Any, *, revision: Any, pitch: Optional[float] = None
+) -> Tuple[str, str, Optional[float], Any]:
     """A hashable cache key for a net's *effective* resistance model.
 
-    The key is ``(net_name, model, pitch)``, where *model* is the resolved model
-    (``choice.model`` for a :class:`ModelChoice`, honouring an override, or a
-    plain model string) and *pitch* is the mesh pitch in mm for a meshed pour
-    (rounded to 6 dp to match v0.13's ``round(pitch, 6)`` keying), else ``None``.
-    Two analyses of the same net with the same resolved model and pitch share one
-    factorization (ARCH-007 batch reuse).
+    The key is ``(net_name, model, pitch, revision)``:
+
+    - *model* is the resolved model (``choice.model`` for a :class:`ModelChoice`,
+      honouring an override, or a plain model string);
+    - *pitch* is the mesh pitch in mm for a meshed pour (rounded to 6 dp to match
+      v0.13's ``round(pitch, 6)`` keying), else ``None``;
+    - *revision* (**required**) is an immutable, hashable token identifying the
+      electrical-input state behind the graph — a board hash, a resolved-override
+      fingerprint, or :func:`network_fingerprint` of the built network. It MUST
+      change whenever topology or any edge value changes (S8.18). Omitting it or
+      reusing a stale one would reuse a factorization built from different copper
+      and return a wrong resistance, so it has no default.
+
+    Two analyses share one factorization only when all four components match.
     """
+    if revision is None:
+        raise ValueError(
+            "effective_model_key requires a non-None revision token identifying "
+            "the electrical inputs (S8.18); use network_fingerprint() if you have "
+            "no cheaper immutable token"
+        )
     model = choice.model if isinstance(choice, ModelChoice) else str(choice)
     pk = round(float(pitch), 6) if pitch is not None else None
-    return (str(net_name), model, pk)
+    return (str(net_name), model, pk, revision)
 
 
 class FactorizationCache:
-    """Cache of :class:`FactorizedNetwork` keyed by effective model.
+    """Cache of :class:`FactorizedNetwork` keyed by effective model + revision.
 
     ``factorized(key, build)`` returns the cached factorization for *key*, or
     builds it on a miss by calling *build* (a zero-argument callable returning a
     :class:`~pathminer.core.network.ResistorNetwork`) and factoring it. The graph
     is built lazily — only on a miss — so a batch or what-if sweep that revisits
-    the same ``(net, model, pitch)`` reuses both the construction and the
-    factorization. ``hits`` / ``misses`` expose the reuse.
+    the same effective model reuses both the construction and the factorization.
+    ``hits`` / ``misses`` expose the reuse.
+
+    *key* MUST encode the electrical-input revision (build it with
+    :func:`effective_model_key`, whose required *revision* satisfies the S8.18
+    validity contract above). A key that changes when, and only when, the inputs
+    change gives correct reuse: unchanged inputs hit (``build`` is not called),
+    changed inputs miss and rebuild. The cache trusts the key — it cannot inspect
+    a network it did not build — so a key that fails to reflect an input change
+    would serve a stale factorization; that responsibility lives in the key.
     """
 
     def __init__(
@@ -529,7 +615,17 @@ def resistance_result(
 
     ``scenario.analysis_type`` must be :data:`RESISTANCE_ANALYSIS_TYPE`
     (``AnalysisResult`` enforces ``analysis_type == scenario.analysis_type``).
+
+    Raises ``ValueError`` when *pairs* is empty: a result with no solved pair
+    cannot honestly claim ``PASS`` / ``converged=True`` for zero solves (Session
+    13 repair, coordinator group 3).
     """
+    pairs = list(pairs)
+    if not pairs:
+        raise ValueError(
+            "resistance_result requires at least one solved pair; a zero-solve "
+            "analysis must not be reported as PASS/converged (S7.5)"
+        )
     metrics: Dict[str, float] = {}
     units: Dict[str, str] = {}
     breakdown: List[Dict[str, Any]] = []
@@ -612,7 +708,24 @@ def make_resistance_analysis(
     *build_network* is a zero-argument callable returning a
     :class:`~pathminer.core.network.ResistorNetwork`. *pairs* are the terminal
     pairs to solve; their names are resolved through the network's ``terminals``.
+
+    Raises ``ValueError`` when *pairs* is empty (an analysis with nothing to
+    solve is rejected, never reported as a solved PASS — Session 13 repair,
+    coordinator group 3), or when a *cache* is given without a *cache_key* (a
+    cache needs a key that encodes the electrical-input revision; see
+    :func:`effective_model_key` and the S8.18 validity contract).
     """
+    pairs = tuple(pairs)
+    if not pairs:
+        raise ValueError(
+            "make_resistance_analysis requires at least one terminal pair to "
+            "solve; refusing to build a zero-solve analysis"
+        )
+    if cache is not None and cache_key is None:
+        raise ValueError(
+            "a FactorizationCache requires a cache_key that encodes the "
+            "electrical-input revision (build it with effective_model_key)"
+        )
 
     def work(scenario: AnalysisScenario, progress: Any) -> AnalysisResult:
         model_name = choice.model if isinstance(choice, ModelChoice) else str(choice)

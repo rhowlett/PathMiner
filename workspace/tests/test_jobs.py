@@ -17,6 +17,8 @@ These tests cover:
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from pathminer.analysis.jobs import Cancellation, Job, JobCancelled, Progress
@@ -261,3 +263,95 @@ def test_job_default_cancellation_created():
     scen = _scenario()
     job = Job("job-1", scen, _ok_work(_result_for(scen)))
     assert isinstance(job.cancellation, Cancellation)
+
+
+# ---------------------------------------------------------------------------
+# Observer-exception isolation (coordinator group 2)
+# ---------------------------------------------------------------------------
+
+
+def _raise_on(statuses):
+    """An observer that raises when the job reaches any status in *statuses*."""
+    def observer(state):
+        if state.status in statuses:
+            raise RuntimeError(f"observer boom at {state.status.value}")
+    return observer
+
+
+def test_observer_exception_on_initial_running_does_not_strand_job():
+    """An observer raising on the first RUNNING event must not strand the job."""
+    scen = _scenario()
+    result = _result_for(scen)
+    ran = {"did": False}
+
+    def work(scenario, progress):
+        ran["did"] = True
+        return result
+
+    job = Job("job-1", scen, work, observer=_raise_on({JobStatus.RUNNING}))
+    final = job.run()                               # must not raise
+    assert ran["did"] is True                       # work still executed
+    assert final.status is JobStatus.SUCCEEDED
+    assert final.result is result
+    assert job.observer_errors                       # the failure is recorded, not lost
+
+
+def test_observer_exception_on_terminal_event_recorded():
+    """An observer raising on the terminal event leaves a truthful terminal state."""
+    scen = _scenario()
+    job = Job("job-1", scen, _ok_work(_result_for(scen)),
+              observer=_raise_on({JobStatus.SUCCEEDED}))
+    final = job.run()
+    assert final.status is JobStatus.SUCCEEDED
+    assert any("succeeded" in e for e in job.observer_errors)
+
+
+def test_observer_exception_on_progress_event_does_not_fail_job():
+    """A progress-tick observer failure neither fails nor stalls the computation."""
+    scen = _scenario()
+    job = Job("job-1", scen, _ok_work(_result_for(scen)),
+              observer=_raise_on({JobStatus.RUNNING}))
+    final = job.run()
+    assert final.status is JobStatus.SUCCEEDED
+    # Both the "started" RUNNING and the 0.5 progress RUNNING raised.
+    assert len(job.observer_errors) >= 2
+
+
+# ---------------------------------------------------------------------------
+# Concurrent start (coordinator group 2): the PENDING->RUNNING claim is atomic
+# ---------------------------------------------------------------------------
+
+
+def test_concurrent_start_runs_work_at_most_once():
+    """Two callers entering run() together: exactly one runs the work."""
+    scen = _scenario()
+    result = _result_for(scen)
+    runs = {"n": 0}
+    run_lock = threading.Lock()
+    barrier = threading.Barrier(2)
+
+    def work(scenario, progress):
+        with run_lock:
+            runs["n"] += 1
+        return result
+
+    job = Job("job-1", scen, work)
+    outcomes = []
+    errors = []
+
+    def caller():
+        barrier.wait()                              # both arrive at run() together
+        try:
+            outcomes.append(job.run().status)
+        except Exception as exc:                    # the loser raises JobError
+            errors.append(type(exc).__name__)
+
+    threads = [threading.Thread(target=caller) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert runs["n"] == 1                            # work executed exactly once
+    assert outcomes == [JobStatus.SUCCEEDED]
+    assert errors == ["JobError"]

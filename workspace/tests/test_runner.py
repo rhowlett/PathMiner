@@ -26,6 +26,8 @@ from pathminer.analysis.resistance import (
     FactorizationCache,
     effective_model_key,
     make_resistance_analysis,
+    network_fingerprint,
+    resistance_result,
 )
 from pathminer.analysis.runner import AnalysisRunner, RunnerError
 from pathminer.core.network import ResistorNetwork
@@ -162,7 +164,7 @@ def test_run_factors_net_once_for_all_pairs():
         return net
 
     cache = FactorizationCache()
-    key = effective_model_key("NET1", LADDER_CHOICE)
+    key = effective_model_key("NET1", LADDER_CHOICE, revision=network_fingerprint(_net()))
     pairs = [PairRef("A", "B"), PairRef("A", "M"), PairRef("M", "B")]
     work = _resistance_work(pairs, cache=cache, cache_key=key, build=build)
     r = AnalysisRunner()
@@ -178,7 +180,7 @@ def test_run_factors_net_once_for_all_pairs():
 def test_cache_reused_across_runs():
     """Two runs of the same effective model build the graph once (cache hit)."""
     cache = FactorizationCache()
-    key = effective_model_key("NET1", LADDER_CHOICE)
+    key = effective_model_key("NET1", LADDER_CHOICE, revision=network_fingerprint(_net()))
     builds = {"n": 0}
 
     def build():
@@ -252,3 +254,36 @@ def test_default_job_id_is_assigned():
     r.register(RESISTANCE_ANALYSIS_TYPE, _resistance_work([PairRef("A", "B")]))
     job = r.create_job(_scenario())
     assert job.state.job_id.startswith("job-")
+
+
+# ---------------------------------------------------------------------------
+# Empty analysis is not "solved" (coordinator group 3)
+# ---------------------------------------------------------------------------
+
+
+def test_empty_pairs_rejected_in_make_resistance_analysis():
+    """An analysis with nothing to solve is rejected, not built."""
+    with pytest.raises(ValueError, match="at least one terminal pair"):
+        make_resistance_analysis(_net, [], LADDER_CHOICE)
+
+
+def test_empty_pairs_rejected_in_resistance_result():
+    """Direct result assembly refuses to report zero solves as PASS/converged."""
+    with pytest.raises(ValueError, match="at least one solved pair"):
+        resistance_result(_scenario(), "run-1", LADDER_CHOICE, [])
+
+
+def test_nonempty_result_still_reports_converged():
+    """A normal (non-empty) result still reports converged=True — guard is narrow."""
+    r = AnalysisRunner()
+    r.register(RESISTANCE_ANALYSIS_TYPE, _resistance_work([PairRef("A", "B")]))
+    res = r.run(_scenario(), job_id="job-1").result
+    assert res.solver.converged is True
+    assert res.solver.backend == "dense"
+
+
+def test_cache_requires_cache_key():
+    """A FactorizationCache without a key is rejected (it needs an input revision)."""
+    with pytest.raises(ValueError, match="cache_key"):
+        make_resistance_analysis(_net, [PairRef("A", "B")], LADDER_CHOICE,
+                                 cache=FactorizationCache(), cache_key=None)

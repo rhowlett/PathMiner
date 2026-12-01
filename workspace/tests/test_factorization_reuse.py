@@ -25,6 +25,7 @@ from pathminer.analysis.resistance import (
     FactorizationCache,
     FactorizedNetwork,
     effective_model_key,
+    network_fingerprint,
 )
 from pathminer.core.network import ResistorNetwork
 from pathminer.core.solver import (
@@ -237,25 +238,44 @@ def test_disconnected_after_building_other_component():
 
 def test_effective_model_key_components():
     ladder = select_model(has_pour=True, aspect=5.0)       # -> ladder
-    assert effective_model_key("NET1", ladder) == ("NET1", "ladder", None)
+    assert effective_model_key("NET1", ladder, revision="r1") == \
+        ("NET1", "ladder", None, "r1")
     mesh = select_model(has_pour=True, aspect=1.2)         # -> mesh (too square)
-    assert effective_model_key("NET1", mesh, pitch=0.25) == ("NET1", "mesh", 0.25)
+    assert effective_model_key("NET1", mesh, pitch=0.25, revision="r1") == \
+        ("NET1", "mesh", 0.25, "r1")
 
 
 def test_effective_model_key_distinguishes_override():
     """An override changes the effective model, hence the cache key."""
     auto = select_model(has_pour=True, aspect=5.0)                  # ladder
     forced = select_model(has_pour=True, aspect=5.0, override="mesh")
-    assert effective_model_key("NET1", auto) != effective_model_key("NET1", forced)
-    assert effective_model_key("NET1", forced)[1] == "mesh"
+    assert effective_model_key("NET1", auto, revision="r") != \
+        effective_model_key("NET1", forced, revision="r")
+    assert effective_model_key("NET1", forced, revision="r")[1] == "mesh"
 
 
 def test_effective_model_key_distinguishes_pitch_and_net():
     mesh = select_model(has_pour=True, aspect=1.0)
-    assert effective_model_key("N", mesh, pitch=0.25) != \
-        effective_model_key("N", mesh, pitch=0.5)
-    assert effective_model_key("N1", mesh, pitch=0.25) != \
-        effective_model_key("N2", mesh, pitch=0.25)
+    assert effective_model_key("N", mesh, pitch=0.25, revision="r") != \
+        effective_model_key("N", mesh, pitch=0.5, revision="r")
+    assert effective_model_key("N1", mesh, pitch=0.25, revision="r") != \
+        effective_model_key("N2", mesh, pitch=0.25, revision="r")
+
+
+def test_effective_model_key_requires_revision():
+    """revision is mandatory (S8.18): a key without it cannot certify reuse."""
+    ladder = select_model(has_pour=True, aspect=5.0)
+    with pytest.raises(TypeError):
+        effective_model_key("NET1", ladder)              # missing required kw
+    with pytest.raises(ValueError, match="revision"):
+        effective_model_key("NET1", ladder, revision=None)
+
+
+def test_effective_model_key_distinguishes_revision():
+    """Same net/model/pitch but a changed electrical revision is a different key."""
+    ladder = select_model(has_pour=True, aspect=5.0)
+    assert effective_model_key("N", ladder, revision="rev-a") != \
+        effective_model_key("N", ladder, revision="rev-b")
 
 
 def test_cache_builds_once_per_key():
@@ -286,6 +306,116 @@ def test_cache_separate_keys_build_separately():
 
 def test_cache_result_matches_direct_solve():
     cache = FactorizationCache()
-    fn = cache.factorized(("NET", "ladder", None),
+    fn = cache.factorized(("NET", "ladder", None, "rev"),
                           lambda: ResistorNetwork.from_edges(SERIES))
     assert fn.resistance(0, 3).resistance == pytest.approx(6.0)
+
+
+# ---------------------------------------------------------------------------
+# Cache validity contract (S8.18): reuse only when topology AND values unchanged
+# ---------------------------------------------------------------------------
+
+
+def test_network_fingerprint_reflects_values_and_topology():
+    base = [("A", "B", 1.0)]
+    assert network_fingerprint(base) == network_fingerprint([("A", "B", 1.0)])
+    assert network_fingerprint(base) == network_fingerprint([("B", "A", 1.0)])  # order-free
+    assert network_fingerprint(base) != network_fingerprint([("A", "B", 10.0)])  # value
+    assert network_fingerprint(base) != network_fingerprint(
+        [("A", "B", 1.0), ("B", "C", 2.0)])                                     # topology
+    # Works from a ResistorNetwork too (uses its collapsed edge_list).
+    assert network_fingerprint(ResistorNetwork.from_edges(base)) == \
+        network_fingerprint(base)
+
+
+def test_cache_distinguishes_changed_edge_values():
+    """The coordinator's stale-cache repro: same net/model/pitch, changed R.
+
+    With the edge-value revision folded into the key, the second build is a miss
+    and returns the new resistance instead of the stale factorization.
+    """
+    cache = FactorizationCache()
+    choice = select_model(has_pour=True, aspect=5.0)
+    net1 = ResistorNetwork.from_edges([("A", "B", 1.0)])
+    net2 = ResistorNetwork.from_edges([("A", "B", 10.0)])
+    builds = {"n": 0}
+
+    def build(net):
+        def _b():
+            builds["n"] += 1
+            return net
+        return _b
+
+    k1 = effective_model_key("NET1", choice, revision=network_fingerprint(net1))
+    k2 = effective_model_key("NET1", choice, revision=network_fingerprint(net2))
+    r1 = cache.factorized(k1, build(net1)).resistance("A", "B").resistance
+    r2 = cache.factorized(k2, build(net2)).resistance("A", "B").resistance
+    assert r1 == pytest.approx(1.0)
+    assert r2 == pytest.approx(10.0)             # NOT the stale 1.0
+    assert builds["n"] == 2                       # both builders ran
+
+
+def test_cache_reuses_for_unchanged_inputs():
+    """Unchanged inputs still reuse — reuse is preserved, not disabled."""
+    cache = FactorizationCache()
+    choice = select_model(has_pour=True, aspect=5.0)
+    net = ResistorNetwork.from_edges([("A", "B", 1.0)])
+    key = effective_model_key("NET1", choice, revision=network_fingerprint(net))
+    builds = {"n": 0}
+
+    def build():
+        builds["n"] += 1
+        return net
+
+    f1 = cache.factorized(key, build)
+    f2 = cache.factorized(key, build)
+    assert f1 is f2 and builds["n"] == 1
+    assert cache.hits == 1 and cache.misses == 1
+
+
+def test_cache_distinguishes_boards_sharing_net_name():
+    """Two different boards with the same net name do not collide."""
+    cache = FactorizationCache()
+    choice = select_model(has_pour=True, aspect=5.0)
+    board_a = ResistorNetwork.from_edges([("A", "B", 1.0)])
+    board_b = ResistorNetwork.from_edges([("A", "B", 7.0)])
+    ka = effective_model_key("NET1", choice, revision="board-A:" + network_fingerprint(board_a))
+    kb = effective_model_key("NET1", choice, revision="board-B:" + network_fingerprint(board_b))
+    assert ka != kb
+    ra = cache.factorized(ka, lambda: board_a).resistance("A", "B").resistance
+    rb = cache.factorized(kb, lambda: board_b).resistance("A", "B").resistance
+    assert ra == pytest.approx(1.0) and rb == pytest.approx(7.0)
+    assert len(cache) == 2
+
+
+def test_factorized_network_is_immutable_snapshot():
+    """Mutating the SOURCE network must not change an existing factorization.
+
+    The coordinator's repro: edges A-B=1, B-C=2, A-C=10 give R(A,C)=30/13; after
+    merging A,B on the ORIGINAL network the cached object must keep returning the
+    snapshot value (not a value that mixes old edges with new canonicalization).
+    """
+    net = ResistorNetwork.from_edges([("A", "B", 1.0), ("B", "C", 2.0), ("A", "C", 10.0)])
+    fn = FactorizedNetwork(net)
+    snapshot = fn.resistance("A", "C").resistance
+    assert snapshot == pytest.approx(30.0 / 13.0)        # 2.3076923...
+    fingerprint_before = fn.fingerprint
+
+    net.merge("A", "B")                                   # mutate the source
+    assert fn.resistance("A", "C").resistance == pytest.approx(snapshot)  # unchanged
+    assert fn.fingerprint == fingerprint_before
+    # A fresh factorization of the mutated network sees the merge.
+    assert FactorizedNetwork(net).resistance("A", "C").resistance == \
+        pytest.approx(10.0 * 2.0 / (10.0 + 2.0))         # 1.6666...
+
+
+def test_factorized_snapshot_resolves_terminals_at_construction():
+    """Terminal→node resolution uses the construction-time canonicalization."""
+    net = ResistorNetwork.from_edges([("A", "B", 1.0), ("B", "C", 2.0), ("A", "C", 10.0)])
+    net.terminals["src"] = "A"
+    net.terminals["dst"] = "C"
+    fn = FactorizedNetwork(net)
+    r = fn.resistance(fn.terminals["src"], fn.terminals["dst"]).resistance
+    net.merge("A", "B")                                   # later mutation ignored
+    assert fn.resistance(fn.terminals["src"], fn.terminals["dst"]).resistance == \
+        pytest.approx(r)
