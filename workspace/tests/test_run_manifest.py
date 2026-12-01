@@ -75,7 +75,10 @@ def _minimal_manifest(run_id: str) -> dict:
 
 
 def _succeeded_manifest(run_id: str) -> dict:
-    """Minimal valid manifest for a completed 'succeeded' run."""
+    """Minimal valid manifest for a completed 'succeeded' run (round 2: includes
+    all S9.11 required provenance fields — board_hash, result_hash, tool_version,
+    backend (non-empty) plus input_hashes, schema_versions, settings, runtime_s
+    (must be present))."""
     return {
         "schema_version": "1.0",
         "run_id": run_id,
@@ -84,6 +87,11 @@ def _succeeded_manifest(run_id: str) -> dict:
         "board_hash": "abc123",
         "result_hash": "def456",
         "tool_version": "0.14.0",
+        "backend": "dense",
+        "input_hashes": {},
+        "schema_versions": {"run_manifest": "1.0"},
+        "settings": {},
+        "runtime_s": 1.23,
     }
 
 
@@ -272,6 +280,7 @@ def test_write_manifest_all_optional_fields(layout):
         "scenario_id": "scen-001",
         "runtime_s": 1.23,
         "result_hash": "fedcba",
+        "settings": {"max_iterations": 100},
     }
     path = write_manifest(layout, manifest)
     assert path.is_file()
@@ -562,3 +571,216 @@ def test_regression_settings_field_accepted(layout):
     assert path.is_file()
     loaded = load_manifest(path)
     assert loaded["settings"]["max_iterations"] == 100
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — round 2 (Group 4 continued + read-side validation)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_no_filesystem_mutation_on_schema_failure(layout):
+    """write_manifest with an invalid schema must not create any directory.
+
+    Defect (pre-repair): _check_manifest_before_write did not call
+    validate_document; schema validation happened inside atomic_write_json
+    AFTER create_run_dir had already created the results/<run-id>/ directory.
+    A schema-invalid manifest left an empty directory on disk.
+    """
+    rid = generate_run_id()
+    with pytest.raises(Exception):  # ValidationError from invalid status
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "INVALID_STATUS",
+        })
+    assert not (layout.results_dir / rid).exists()
+
+
+def test_regression_load_manifest_rejects_identity_mismatch(tmp_path: Path):
+    """load_manifest must raise when the manifest run_id differs from the dir name.
+
+    Defect (pre-repair): load_manifest only schema-validated the document; it
+    did not compare the manifest's run_id field against the containing directory
+    name, so a tampered or mis-placed manifest went undetected.
+    """
+    import json
+
+    dir_name = "2026-11-30T00-00-00-aaaabbbb"
+    run_dir = tmp_path / dir_name
+    run_dir.mkdir()
+    # Write a manifest whose run_id DIFFERS from the directory name.
+    manifest_file = run_dir / "manifest.json"
+    manifest_file.write_text(json.dumps({
+        "schema_version": "1.0",
+        "run_id": "2026-11-30T00-00-00-ccccdddd",  # valid format, wrong name
+        "timestamp": "2026-11-30T00:00:00Z",
+        "status": "cancelled",
+    }))
+    with pytest.raises(RunStorageError, match="match|mismatch|identity"):
+        load_manifest(run_dir)
+
+
+def test_regression_load_manifest_rejects_absolute_board_path(tmp_path: Path):
+    """load_manifest must raise when the manifest has an absolute board_path.
+
+    Defect (pre-repair): absolute board paths were only checked on write; a
+    manifest written directly to disk (bypassing write_manifest) could be loaded
+    with an absolute board_path, undermining portability enforcement.
+    """
+    import json
+
+    dir_name = "2026-11-30T00-00-00-aaaabbbb"
+    run_dir = tmp_path / dir_name
+    run_dir.mkdir()
+    manifest_file = run_dir / "manifest.json"
+    manifest_file.write_text(json.dumps({
+        "schema_version": "1.0",
+        "run_id": dir_name,
+        "timestamp": "2026-11-30T00:00:00Z",
+        "status": "cancelled",
+        "board_path": "/home/user/boards/MyBoard.kicad_pcb",
+    }))
+    with pytest.raises(RunStorageError, match="absolute"):
+        load_manifest(run_dir)
+
+
+def test_regression_load_manifest_rejects_missing_provenance(tmp_path: Path):
+    """load_manifest must raise for a 'succeeded' manifest missing provenance.
+
+    Defect (pre-repair): provenance enforcement was only on write; a manifest
+    written directly to disk without required fields could be loaded silently.
+    """
+    import json
+
+    dir_name = "2026-11-30T00-00-00-aaaabbbb"
+    run_dir = tmp_path / dir_name
+    run_dir.mkdir()
+    manifest_file = run_dir / "manifest.json"
+    manifest_file.write_text(json.dumps({
+        "schema_version": "1.0",
+        "run_id": dir_name,
+        "timestamp": "2026-11-30T00:00:00Z",
+        "status": "succeeded",
+        # Intentionally missing board_hash, result_hash, tool_version, etc.
+    }))
+    with pytest.raises(RunStorageError, match="board_hash|provenance|non-empty"):
+        load_manifest(run_dir)
+
+
+def test_regression_succeeded_requires_backend(layout):
+    """A 'succeeded' manifest missing 'backend' must be rejected."""
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match="backend"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "succeeded",
+            "board_hash": "abc123",
+            "result_hash": "def456",
+            "tool_version": "0.14.0",
+            # backend intentionally omitted
+            "input_hashes": {},
+            "schema_versions": {"run_manifest": "1.0"},
+            "settings": {},
+            "runtime_s": 1.23,
+        })
+
+
+def test_regression_succeeded_requires_input_hashes(layout):
+    """A 'succeeded' manifest missing 'input_hashes' key must be rejected."""
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match="input_hashes"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "succeeded",
+            "board_hash": "abc123",
+            "result_hash": "def456",
+            "tool_version": "0.14.0",
+            "backend": "dense",
+            # input_hashes intentionally omitted
+            "schema_versions": {"run_manifest": "1.0"},
+            "settings": {},
+            "runtime_s": 1.23,
+        })
+
+
+def test_regression_succeeded_requires_schema_versions(layout):
+    """A 'succeeded' manifest missing 'schema_versions' key must be rejected."""
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match="schema_versions"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "succeeded",
+            "board_hash": "abc123",
+            "result_hash": "def456",
+            "tool_version": "0.14.0",
+            "backend": "dense",
+            "input_hashes": {},
+            # schema_versions intentionally omitted
+            "settings": {},
+            "runtime_s": 1.23,
+        })
+
+
+def test_regression_succeeded_requires_settings(layout):
+    """A 'succeeded' manifest missing the 'settings' key must be rejected."""
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match="settings"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "succeeded",
+            "board_hash": "abc123",
+            "result_hash": "def456",
+            "tool_version": "0.14.0",
+            "backend": "dense",
+            "input_hashes": {},
+            "schema_versions": {"run_manifest": "1.0"},
+            # settings intentionally omitted
+            "runtime_s": 1.23,
+        })
+
+
+def test_regression_succeeded_requires_runtime_s(layout):
+    """A 'succeeded' manifest missing 'runtime_s' key must be rejected."""
+    rid = generate_run_id()
+    with pytest.raises(RunStorageError, match="runtime_s"):
+        write_manifest(layout, {
+            "schema_version": "1.0",
+            "run_id": rid,
+            "timestamp": "2026-11-30T00:00:00Z",
+            "status": "succeeded",
+            "board_hash": "abc123",
+            "result_hash": "def456",
+            "tool_version": "0.14.0",
+            "backend": "dense",
+            "input_hashes": {},
+            "schema_versions": {"run_manifest": "1.0"},
+            "settings": {},
+            # runtime_s intentionally omitted
+        })
+
+
+def test_regression_create_run_dir_symlink_escape_rejected(layout, tmp_path: Path):
+    """create_run_dir must raise when the run directory is a symlink outside results/.
+
+    Defect (pre-repair): create_run_dir used mkdir with exist_ok=True but did not
+    verify the resolved path after creation; a pre-existing symlink at
+    results/<run-id> pointing outside the project escaped undetected.
+    """
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    # Pre-create the run directory as a symlink to outside the project.
+    layout.results_dir.mkdir(parents=True, exist_ok=True)
+    rid = "2026-11-30T00-00-00-evilaaaa"
+    evil_link = layout.results_dir / rid
+    evil_link.symlink_to(outside)
+    with pytest.raises(RunStorageError, match="outside|escape|symlink"):
+        create_run_dir(layout, rid)

@@ -186,7 +186,8 @@ def _safe_archive_path(path_str: str) -> str:
 
     # Check traversal — split on BOTH separators so "..\\evil" is caught on
     # POSIX where Path("..\\evil").parts gives one component ("..\\evil"),
-    # not two ("..","evil").
+    # not two ("..","evil").  Also reject lone '.' components (round 2:
+    # canonical-path enforcement; './project.json' aliases 'project.json').
     components: List[str] = []
     for part in path_str.replace("\\", "/").split("/"):
         components.append(part)
@@ -195,7 +196,32 @@ def _safe_archive_path(path_str: str) -> str:
             raise BundleError(
                 f"bundle entry path must not contain '..': {path_str!r}"
             )
+        if component == ".":
+            raise BundleError(
+                f"bundle entry path must not contain '.' components: {path_str!r}"
+            )
 
+    return path_str
+
+
+def _canonical_archive_path(path_str: str) -> str:
+    """Validate *path_str* is in canonical archive-path form and return it.
+
+    Round 2: a canonical path has no leading ``./``, no ``.`` components, and
+    no empty components from redundant slashes.  Calls ``_safe_archive_path``
+    first (rejects ``..``, absolute, and ``.`` components), then checks for
+    empty components.
+
+    Raises ``BundleError`` for any non-canonical or unsafe input.
+    """
+    _safe_archive_path(path_str)
+    # Also reject empty components (redundant slashes, e.g. "foo//bar").
+    for component in path_str.replace("\\", "/").split("/"):
+        if component == "":
+            raise BundleError(
+                f"bundle entry path must not contain empty components "
+                f"(redundant slashes): {path_str!r}"
+            )
     return path_str
 
 
@@ -226,6 +252,8 @@ def _classify_archive_path(archive_path: str) -> Optional[str]:
         return prefix_map.get(parts[0])
     if len(parts) == 3 and parts[0] == "results" and parts[2] == "manifest.json":
         return "run_manifest"
+    if len(parts) == 3 and parts[0] == "results" and parts[2] == "result.json":
+        return "result"
     return None
 
 
@@ -388,7 +416,7 @@ def _verify_zip(zf: zipfile.ZipFile, archive_name: str) -> Dict[str, Any]:
         expected_sha256 = entry.get("sha256", "")
 
         try:
-            _safe_archive_path(archive_path)
+            _canonical_archive_path(archive_path)
         except BundleError as exc:
             mismatches.append(str(exc))
             continue
@@ -424,6 +452,39 @@ def _verify_zip(zf: zipfile.ZipFile, archive_name: str) -> Dict[str, Any]:
                         f"{archive_path!r} failed {kind!r} schema validation: "
                         f"{first_err}"
                     )
+                    continue
+
+            # Application-policy checks for specific entries.
+            if archive_path == "project.json" and isinstance(doc, dict):
+                kicad_proj = doc.get("kicad_project")
+                if isinstance(kicad_proj, str):
+                    if posixpath.isabs(kicad_proj) or ntpath.isabs(kicad_proj):
+                        mismatches.append(
+                            f"{archive_path!r}: 'kicad_project' field must be "
+                            f"a relative path, not absolute: {kicad_proj!r}"
+                        )
+
+            if kind == "run_manifest" and isinstance(doc, dict):
+                # Identity check: manifest run_id must match the archive dir name.
+                parts_rm = tuple(PurePosixPath(archive_path).parts)
+                if len(parts_rm) == 3:
+                    expected_rid = parts_rm[1]
+                    manifest_rid = doc.get("run_id")
+                    if manifest_rid is not None and manifest_rid != expected_rid:
+                        mismatches.append(
+                            f"{archive_path!r}: manifest run_id {manifest_rid!r} "
+                            f"does not match archive directory name {expected_rid!r}"
+                        )
+
+    # Required entries: project.json + all registered schema files.
+    listed_paths = {entry.get("path", "") for entry in entries}
+    required_paths = {"project.json"} | {f"schemas/{fn}" for fn in SCHEMA_FILES.values()}
+    missing_required = required_paths - listed_paths
+    if missing_required:
+        mismatches.extend(
+            f"bundle missing required entry: {p!r}"
+            for p in sorted(missing_required)
+        )
 
     if mismatches:
         raise BundleError(
@@ -519,26 +580,25 @@ def export_bundle(
     for _fs_path, archive_path in entries:
         _safe_archive_path(archive_path)
 
-    # Reject source symlinks that escape the layout root (Group 2 repair).
-    # Schema files from SCHEMA_DIR are exempt (they intentionally live outside
-    # the project root).
-    symlink_errors: List[str] = []
+    # Containment check: ALL source files (not just symlinks) must resolve inside
+    # the project root (round 2: a symlinked parent directory could previously
+    # cause a non-symlink file to escape containment unchecked).
+    # Schema files from SCHEMA_DIR are exempt (they live outside the project root
+    # by design).
+    containment_errors: List[str] = []
     for fs_path, archive_path in entries:
-        if fs_path.is_symlink():
-            resolved = fs_path.resolve()
-            # Allow schema files from outside the layout (they're canonical).
-            if not archive_path.startswith("schemas/"):
-                try:
-                    resolved.relative_to(layout_root)
-                except ValueError:
-                    symlink_errors.append(
-                        f"source symlink {archive_path!r} resolves outside "
-                        f"the project root: {resolved}"
-                    )
-    if symlink_errors:
+        if archive_path.startswith("schemas/"):
+            continue
+        resolved = fs_path.resolve()
+        if not resolved.is_relative_to(layout_root):
+            containment_errors.append(
+                f"source file {archive_path!r} resolves outside "
+                f"the project root: {resolved}"
+            )
+    if containment_errors:
         raise BundleError(
-            f"export rejected symlink(s) pointing outside the project root "
-            f"({len(symlink_errors)}):\n  " + "\n  ".join(symlink_errors)
+            f"export rejected file(s) pointing outside the project root "
+            f"({len(containment_errors)}):\n  " + "\n  ".join(containment_errors)
         )
 
     # Check for duplicate archive paths (should not arise given the _BUNDLED_SUBDIRS
@@ -679,7 +739,7 @@ def import_bundle(
     target_root = target_layout.root.resolve()
 
     # Step 2: pre-flight all destination conditions.
-    skip_paths: set = set()   # archive paths to skip (identical manifest reimport)
+    skip_paths: set = set()   # archive paths to skip (identical content, immutable)
     for entry in entries:
         archive_path = entry["path"]
         expected_sha256 = entry["sha256"]
@@ -687,8 +747,6 @@ def import_bundle(
         # Destination containment check (symlink escape — Group 2 repair).
         dest = target_layout.root / Path(archive_path)
         try:
-            # resolve() follows all symlinks; use parent + name when dest
-            # doesn't exist yet so we can still check the parent.
             if dest.exists():
                 dest_resolved = dest.resolve()
             else:
@@ -703,18 +761,32 @@ def import_bundle(
                 f"resolution: {archive_path!r} → {dest_resolved}"
             )
 
-        # Immutable manifest protection (Group 3 repair).
-        if _is_manifest_archive_path(archive_path) and dest.exists():
-            existing_sha256 = _sha256_bytes(dest.read_bytes())
-            if existing_sha256 == expected_sha256:
-                skip_paths.add(archive_path)   # identical content; skip silently
-                continue
-            else:
-                raise BundleError(
-                    f"import would replace an existing immutable run manifest "
-                    f"with different content: {archive_path!r}; "
-                    "a run manifest is immutable once written — use a new run_id"
-                )
+        # Whole-run immutability (round 2): ALL files in a completed run dir
+        # are protected once results/<run-id>/manifest.json exists.
+        parts_ap = tuple(PurePosixPath(archive_path).parts)
+        if len(parts_ap) >= 2 and parts_ap[0] == "results":
+            run_id_in_archive = parts_ap[1]
+            run_manifest_on_disk = (
+                target_layout.root / "results" / run_id_in_archive / "manifest.json"
+            )
+            if run_manifest_on_disk.exists():
+                if dest.exists():
+                    existing_sha256 = _sha256_bytes(dest.read_bytes())
+                    if existing_sha256 == expected_sha256:
+                        skip_paths.add(archive_path)
+                        continue
+                    else:
+                        raise BundleError(
+                            f"import would modify a file in a completed run: "
+                            f"{archive_path!r}; once a run manifest exists, "
+                            "all files in that run directory are immutable"
+                        )
+                else:
+                    raise BundleError(
+                        f"import would add a file to a completed run directory: "
+                        f"{archive_path!r}; once a run manifest exists, "
+                        "all files in that run directory are immutable"
+                    )
 
         if dest.exists() and not overwrite:
             raise BundleError(
@@ -723,7 +795,9 @@ def import_bundle(
             )
 
     # Step 3: staged installation — write to temp files, then atomic rename.
-    staged: List[Tuple[Path, Path]] = []  # (temp_path, dest_path)
+    # Track (tmp_path, dest, prior_bytes) for failure recovery (round 2).
+    staged: List[Tuple[Path, Path, Optional[bytes]]] = []
+    renamed_count = 0
     try:
         for entry in entries:
             archive_path = entry["path"]
@@ -733,6 +807,8 @@ def import_bundle(
             data = file_bytes[archive_path]
             dest = target_layout.root / Path(archive_path)
             dest.parent.mkdir(parents=True, exist_ok=True)
+
+            prior: Optional[bytes] = dest.read_bytes() if dest.exists() else None
 
             fd, tmp_name = tempfile.mkstemp(
                 prefix=f".import-{dest.name}.",
@@ -751,21 +827,43 @@ def import_bundle(
                 except OSError:
                     pass
                 raise
-            staged.append((tmp_path, dest))
+            staged.append((tmp_path, dest, prior))
 
         # Step 4: publish — atomic rename of each staged file.
-        published = staged[:]
-        staged = []  # clear so cleanup handler below sees nothing to remove
-        for tmp_path, dest in published:
+        # Track renamed_count so the except handler knows what to clean/restore.
+        for tmp_path, dest, _prior in staged:
             os.replace(tmp_path, dest)
+            renamed_count += 1
 
     except BaseException:
-        # Cleanup any temp files that were staged but not yet renamed.
-        for tmp_path, _dest in staged:
+        # Clean any temp files that were staged but not yet renamed.
+        for tmp_path, _dest, _prior in staged[renamed_count:]:
             try:
                 tmp_path.unlink()
             except OSError:
                 pass
+        # Restore destinations that were overwritten before the failure.
+        for _tmp, dest, prior in staged[:renamed_count]:
+            if prior is not None:
+                fd2, tname = tempfile.mkstemp(
+                    prefix=".restore.", suffix=".tmp", dir=str(dest.parent)
+                )
+                try:
+                    with os.fdopen(fd2, "wb") as fh:
+                        fh.write(prior)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tname, str(dest))
+                except Exception:
+                    try:
+                        os.unlink(tname)
+                    except OSError:
+                        pass
+            else:
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
         raise
 
     return bundle_manifest_doc

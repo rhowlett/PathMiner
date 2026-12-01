@@ -95,7 +95,8 @@ def _cancelled_manifest(run_id: str) -> dict:
 
 
 def _succeeded_manifest(run_id: str) -> dict:
-    """Minimal valid manifest for a completed 'succeeded' run."""
+    """Minimal valid manifest for a completed 'succeeded' run (round 2: includes
+    all S9.11 required provenance fields)."""
     return {
         "schema_version": "1.0",
         "run_id": run_id,
@@ -104,6 +105,11 @@ def _succeeded_manifest(run_id: str) -> dict:
         "board_hash": "abc123",
         "result_hash": "def456",
         "tool_version": "0.14.0",
+        "backend": "dense",
+        "input_hashes": {},
+        "schema_versions": {"run_manifest": "1.0"},
+        "settings": {},
+        "runtime_s": 1.23,
     }
 
 
@@ -852,6 +858,287 @@ def test_regression_export_includes_all_run_files(layout, bundle_path, tmp_path:
 # ---------------------------------------------------------------------------
 # Helpers (zip manipulation for failure tests)
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — round 2 (Groups 1-4)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_noncanonical_path_alias_rejected(tmp_path: Path):
+    """A bundle entry with path './project.json' must be rejected.
+
+    Defect (pre-repair): _safe_archive_path only rejected '..' components;
+    a '.' component in './project.json' was invisible, allowing a zip entry
+    to alias the canonical 'project.json' path.
+    """
+    with pytest.raises(BundleError, match=r"\.|components"):
+        _safe_archive_path("./project.json")
+
+
+def test_regression_empty_entries_requires_project_and_schemas(tmp_path: Path):
+    """A bundle with empty entries list must be rejected: project.json + schemas required.
+
+    Defect (pre-repair): _verify_zip only checked listed entries against checksums;
+    it did not enforce that project.json and schema files were present.
+    """
+    bm = {
+        "schema_version": "1.0",
+        "bundle_id": "abc",
+        "created_at": "2026-11-30T00:00:00Z",
+        "tool_version": "",
+        "entries": [],
+    }
+    bad = tmp_path / "empty_entries.pathminer.bundle"
+    with zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm))
+    with pytest.raises(BundleError, match="required|project.json|schemas"):
+        verify_bundle(bad)
+
+
+def test_regression_result_json_empty_object_rejected(tmp_path: Path, layout, bundle_path):
+    """A results/*/result.json containing '{}' must be rejected by verify_bundle.
+
+    Defect (pre-repair): result.json was not classified as a schema-validated
+    entry, so an empty object (which fails the 'result' schema) passed verify_bundle.
+    """
+    # First build a valid bundle to get the structure right.
+    rid = generate_run_id()
+    write_manifest(layout, _cancelled_manifest(rid))
+    # Add an empty result.json to the run dir.
+    (layout.results_dir / rid / "result.json").write_text("{}")
+    # Export with results.
+    export_bundle(layout, bundle_path, include_results=True)
+
+    # Now tamper: replace the result.json with a schema-failing empty object.
+    empty_result = json.dumps({}).encode()
+    empty_sha256 = hashlib.sha256(empty_result).hexdigest()
+
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    result_key = f"results/{rid}/result.json"
+    all_data[result_key] = empty_result
+    for entry in bm_doc["entries"]:
+        if entry["path"] == result_key:
+            entry["sha256"] = empty_sha256
+
+    tampered = tmp_path / "tampered.pathminer.bundle"
+    with zipfile.ZipFile(tampered, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="schema|validation|result"):
+        verify_bundle(tampered)
+
+
+def test_regression_project_absolute_kicad_project_rejected(tmp_path: Path, layout, bundle_path):
+    """A bundle whose project.json has an absolute kicad_project must be rejected.
+
+    Defect (pre-repair): _verify_zip validated project.json against the schema
+    but did not check application-level rules (kicad_project must be relative).
+    """
+    # Build a valid bundle first.
+    export_bundle(layout, bundle_path)
+
+    abs_project = json.dumps({
+        "schema_version": "1.0",
+        "project_id": "test",
+        "kicad_project": "/absolute/path/Board.kicad_pro",
+    }).encode()
+    abs_sha256 = hashlib.sha256(abs_project).hexdigest()
+
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    all_data["project.json"] = abs_project
+    for entry in bm_doc["entries"]:
+        if entry["path"] == "project.json":
+            entry["sha256"] = abs_sha256
+
+    tampered = tmp_path / "abs_kicad.pathminer.bundle"
+    with zipfile.ZipFile(tampered, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="kicad_project|absolute|relative"):
+        verify_bundle(tampered)
+
+
+def test_regression_run_manifest_identity_mismatch_rejected(
+    tmp_path: Path, layout, bundle_path
+):
+    """A bundle run manifest whose run_id doesn't match the dir name must be rejected.
+
+    Defect (pre-repair): _verify_zip validated run manifests against the schema
+    but did not check that doc['run_id'] matched the containing directory name
+    in the archive path.
+    """
+    rid = generate_run_id()
+    write_manifest(layout, _cancelled_manifest(rid))
+    export_bundle(layout, bundle_path, include_results=True)
+
+    # Tamper: change the manifest's run_id to a different valid run_id.
+    wrong_rid = "2026-01-01T00-00-00-deadbeef"
+    tampered_manifest = json.dumps({
+        "schema_version": "1.0",
+        "run_id": wrong_rid,  # doesn't match the archive dir name (rid)
+        "timestamp": "2026-11-30T00:00:00Z",
+        "status": "cancelled",
+    }).encode()
+    tampered_sha256 = hashlib.sha256(tampered_manifest).hexdigest()
+
+    with zipfile.ZipFile(bundle_path, "r") as zin:
+        bm_doc = json.loads(zin.read(BUNDLE_MANIFEST_NAME))
+        all_data = {e["path"]: zin.read(e["path"]) for e in bm_doc["entries"]}
+
+    mkey = f"results/{rid}/manifest.json"
+    all_data[mkey] = tampered_manifest
+    for entry in bm_doc["entries"]:
+        if entry["path"] == mkey:
+            entry["sha256"] = tampered_sha256
+
+    tampered = tmp_path / "id_mismatch.pathminer.bundle"
+    with zipfile.ZipFile(tampered, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr(BUNDLE_MANIFEST_NAME, json.dumps(bm_doc))
+        for ap, data in all_data.items():
+            if ap != BUNDLE_MANIFEST_NAME:
+                zout.writestr(ap, data)
+
+    with pytest.raises(BundleError, match="run_id|identity|match"):
+        verify_bundle(tampered)
+
+
+def test_regression_new_file_addition_to_completed_run_rejected(
+    layout, bundle_path, tmp_path: Path
+):
+    """import_bundle must refuse to add a new file to a completed run directory.
+
+    Defect (pre-repair): whole-run immutability only protected the manifest file
+    itself; other files in a completed run directory could be added or modified
+    freely, violating the run's integrity.
+    """
+    rid = generate_run_id()
+    write_manifest(layout, _cancelled_manifest(rid))
+
+    # Add an extra file to the run directory.
+    (layout.results_dir / rid / "extra.json").write_text('{"extra": true}')
+    export_bundle(layout, bundle_path, include_results=True)
+
+    # Set up a fresh layout and import to establish the completed run.
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # Build a "new addition" bundle with an extra file in the same run dir.
+    (layout.results_dir / rid / "newfile.json").write_text('{"new": true}')
+    new_bundle = tmp_path / f"new{BUNDLE_EXTENSION}"
+    export_bundle(layout, new_bundle, include_results=True)
+
+    with pytest.raises(BundleError, match="completed run|immutable|add"):
+        import_bundle(new_bundle, dest, overwrite=True)
+
+
+def test_regression_different_content_in_completed_run_rejected(
+    layout, bundle_path, tmp_path: Path
+):
+    """import_bundle must refuse to change diagnostics.json in a completed run.
+
+    Defect (pre-repair): only manifest.json was immutable; diagnostics.json and
+    other run-dir files could be silently replaced even with overwrite=True.
+    """
+    rid = generate_run_id()
+    write_manifest(layout, _cancelled_manifest(rid))
+    (layout.results_dir / rid / "diagnostics.json").write_text('{"v": 1}')
+    export_bundle(layout, bundle_path, include_results=True)
+
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+    import_bundle(bundle_path, dest, overwrite=True)
+
+    # Build a bundle with changed diagnostics.json content.
+    (layout.results_dir / rid / "diagnostics.json").write_text('{"v": 2}')
+    changed_bundle = tmp_path / f"changed{BUNDLE_EXTENSION}"
+    export_bundle(layout, changed_bundle, include_results=True)
+
+    with pytest.raises(BundleError, match="completed run|immutable|modify"):
+        import_bundle(changed_bundle, dest, overwrite=True)
+
+
+def test_regression_rename_failure_cleans_temps_and_restores(
+    populated_layout, bundle_path, tmp_path: Path
+):
+    """On rename failure, temp files must be cleaned and prior file content restored.
+
+    Defect (pre-repair): staged = [] was called before the rename loop, clearing
+    the list so the except handler had nothing to clean; temp files were left on
+    disk after a failed os.replace.
+    """
+    import os as _os
+    import unittest.mock
+
+    export_bundle(populated_layout, bundle_path)
+
+    dest_pro = tmp_path / "D" / "D.kicad_pro"
+    dest_pro.parent.mkdir(parents=True, exist_ok=True)
+    dest_pro.write_text("{}")
+    dest = init_project(dest_pro)
+
+    # Inject a failure on the first os.replace call in import_bundle.
+    rename_calls = [0]
+    _real_replace = _os.replace
+
+    def _failing_replace(src, dst):
+        rename_calls[0] += 1
+        if rename_calls[0] == 1:
+            raise OSError("injected rename failure for regression test")
+        return _real_replace(src, dst)
+
+    import pathminer.storage.bundle as bundle_mod
+    with unittest.mock.patch.object(bundle_mod.os, "replace", _failing_replace):
+        with pytest.raises((BundleError, OSError)):
+            import_bundle(bundle_path, dest, overwrite=True)
+
+    # No temp files must remain after the failure.
+    remaining_temps = list(dest.root.rglob(".import-*.tmp"))
+    assert remaining_temps == [], f"temp files left after rename failure: {remaining_temps}"
+
+
+def test_regression_export_symlinked_parent_directory_rejected(
+    layout, bundle_path, tmp_path: Path
+):
+    """export_bundle must reject files whose resolved path escapes the project root,
+    even when the file itself is not a symlink but its parent directory is.
+
+    Defect (pre-repair): only files that were directly symlinks were checked;
+    a regular file inside a symlinked parent directory escaped the check.
+    """
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    # Write a real file inside the outside directory.
+    (outside / "default.json").write_text(
+        '{"schema_version": "1.0", "id": "default"}\n'
+    )
+
+    # Replace the profiles/ directory with a symlink to outside.
+    import shutil
+    shutil.rmtree(layout.profiles_dir, ignore_errors=True)
+    layout.profiles_dir.symlink_to(outside)
+
+    # The profiles/default.json "file" is a regular file (not a symlink), but
+    # it resolves to outside the project root via the symlinked parent.
+    with pytest.raises(BundleError, match="outside|escape|containment|root"):
+        export_bundle(layout, bundle_path)
 
 
 def _tamper_zip_entry(zip_path: Path, entry_name: str, new_content: bytes) -> None:

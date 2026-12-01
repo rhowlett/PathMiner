@@ -58,6 +58,7 @@ from typing import Any, Dict, List, Mapping, Optional, Union
 
 from pathminer.storage.json_store import NO_GUARD, atomic_write_json, read_json
 from pathminer.storage.project import ProjectLayout
+from pathminer.storage.schema import ValidationError, validate_document
 
 __all__ = [
     "RunStorageError",
@@ -76,11 +77,17 @@ MANIFEST_FILE_NAME = "manifest.json"
 
 PathLike = Union[str, Path]
 
-# Metadata required for each status (beyond the four always-required fields
-# schema_version, run_id, timestamp, status).  Enforced in write_manifest.
-_REQUIRED_FOR_STATUS: Mapping[str, List[str]] = {
-    "succeeded": ["board_hash", "result_hash", "tool_version"],
+# Fields that must be PRESENT AND NON-EMPTY for each status (S9.11 provenance).
+_REQUIRED_NON_EMPTY: Mapping[str, List[str]] = {
+    "succeeded": ["board_hash", "result_hash", "tool_version", "backend"],
     "failed": ["board_hash", "tool_version"],
+    "cancelled": [],
+}
+
+# Fields that must be PRESENT (key exists; value may be empty/falsy) for each status.
+_REQUIRED_PRESENT: Mapping[str, List[str]] = {
+    "succeeded": ["input_hashes", "schema_versions", "settings", "runtime_s"],
+    "failed": [],
     "cancelled": [],
 }
 
@@ -178,6 +185,87 @@ def _is_absolute_path(path_str: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Shared manifest validation (round 2 — single validation path)
+# ---------------------------------------------------------------------------
+
+
+def _validate_run_manifest(
+    manifest: Mapping[str, Any], dir_run_id: Optional[str] = None
+) -> None:
+    """Shared manifest validation — schema, identity, path safety, provenance.
+
+    Round 2 (Group 4): single validation path called on write (before
+    directory creation) and on read (after deserialisation).
+
+    Args:
+        manifest: The run manifest document to validate.
+        dir_run_id: Run ID inferred from the containing directory name.
+            When provided, the manifest's ``run_id`` field must match.
+
+    Raises:
+        ValidationError: JSON Schema validation fails.
+        RunStorageError: Application-rule violation (identity, path safety,
+            provenance).
+    """
+    # 1. Schema validation — first because it validates required fields and types.
+    validate_document(manifest, "run_manifest")
+
+    # 2. Identity: manifest run_id must match the directory name when provided.
+    manifest_run_id = manifest.get("run_id")
+    if dir_run_id is not None and manifest_run_id is not None:
+        if dir_run_id != manifest_run_id:
+            raise RunStorageError(
+                f"run directory name {dir_run_id!r} does not match manifest "
+                f"run_id {manifest_run_id!r}; the manifest may have been "
+                "moved or its run_id field edited"
+            )
+
+    # 3. Path safety: board_path and input_hashes keys must be relative.
+    board_path = manifest.get("board_path")
+    if board_path is not None and isinstance(board_path, str):
+        if _is_absolute_path(board_path):
+            raise RunStorageError(
+                f"manifest 'board_path' must be a relative path, not absolute: "
+                f"{board_path!r}; absolute paths are machine-specific and break "
+                "bundle portability (S9.11)"
+            )
+
+    input_hashes = manifest.get("input_hashes")
+    if input_hashes is not None and isinstance(input_hashes, dict):
+        for key in input_hashes:
+            if isinstance(key, str) and _is_absolute_path(key):
+                raise RunStorageError(
+                    f"manifest 'input_hashes' key must be a relative path, "
+                    f"not absolute: {key!r}"
+                )
+
+    # 4. Provenance: completed-run metadata requirements (S9.11).
+    status = manifest.get("status")
+
+    # Fields that must be present and non-empty.
+    missing_non_empty = [
+        f for f in _REQUIRED_NON_EMPTY.get(status, [])
+        if not manifest.get(f)
+    ]
+    if missing_non_empty:
+        raise RunStorageError(
+            f"manifest with status={status!r} must carry non-empty fields: "
+            f"{', '.join(missing_non_empty)} (DATA-011 / S9.11 provenance)"
+        )
+
+    # Fields that must be present (key exists; value may be empty/falsy).
+    missing_present = [
+        f for f in _REQUIRED_PRESENT.get(status, [])
+        if f not in manifest
+    ]
+    if missing_present:
+        raise RunStorageError(
+            f"manifest with status={status!r} must include fields: "
+            f"{', '.join(missing_present)} (DATA-011 / S9.11 provenance)"
+        )
+
+
+# ---------------------------------------------------------------------------
 # Run-directory layout
 # ---------------------------------------------------------------------------
 
@@ -194,10 +282,19 @@ def create_run_dir(layout: ProjectLayout, run_id: str) -> Path:
     """Create ``results/<run-id>/`` and return its path.
 
     Idempotent: an existing directory is left unchanged.  Run ID is validated
-    before any filesystem access (Group 2 repair).
+    before any filesystem access (Group 2 repair).  After mkdir, the resolved
+    path is verified to remain within ``results/`` (round 2: symlink containment).
     """
     run_dir = run_dir_for(layout, run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
+    # Symlink containment: the resolved directory must stay inside results/.
+    resolved = run_dir.resolve()
+    results_root = layout.results_dir.resolve()
+    if not resolved.is_relative_to(results_root):
+        raise RunStorageError(
+            f"run directory {run_dir} resolves to {resolved}, which is outside "
+            f"the results directory {results_root}; possible symlink escape"
+        )
     return run_dir
 
 
@@ -209,16 +306,12 @@ def create_run_dir(layout: ProjectLayout, run_id: str) -> Path:
 def _check_manifest_before_write(
     manifest: Mapping[str, Any], explicit_run_id: Optional[str]
 ) -> str:
-    """Validate *manifest* content rules not covered by JSON Schema, returning
-    the resolved run ID on success.  Raises ``RunStorageError`` for any
-    violation.  Called before creating any directory.
+    """Validate *manifest* content rules before any filesystem mutation, returning
+    the resolved run ID on success.  Raises ``RunStorageError`` or ``ValidationError``
+    for any violation.  Called before creating any directory.
 
-    Group 4 repairs:
-    - run_id consistency: if ``run_id`` kwarg != manifest["run_id"], reject.
-    - Relative ``board_path``: no absolute board paths.
-    - Relative ``input_hashes`` keys: no absolute key paths.
-    - Completed-run metadata: ``succeeded`` and ``failed`` must carry provenance
-      fields; a minimal four-field manifest for a successful run is rejected.
+    Round 2 (Group 4): calls ``_validate_run_manifest`` (schema + app rules)
+    BEFORE returning, so ``create_run_dir`` is never called on a bad manifest.
     """
     manifest_run_id = manifest.get("run_id")
     if explicit_run_id is not None and manifest_run_id is not None:
@@ -233,35 +326,8 @@ def _check_manifest_before_write(
             "manifest must carry a 'run_id' field, or run_id must be passed explicitly"
         )
 
-    # board_path must be relative (portable across machines).
-    board_path = manifest.get("board_path")
-    if board_path is not None and isinstance(board_path, str):
-        if _is_absolute_path(board_path):
-            raise RunStorageError(
-                f"manifest 'board_path' must be a relative path, not absolute: "
-                f"{board_path!r}; absolute paths are machine-specific and break "
-                "bundle portability (S9.11)"
-            )
-
-    # input_hashes keys must be relative paths.
-    input_hashes = manifest.get("input_hashes")
-    if input_hashes is not None and isinstance(input_hashes, dict):
-        for key in input_hashes:
-            if isinstance(key, str) and _is_absolute_path(key):
-                raise RunStorageError(
-                    f"manifest 'input_hashes' key must be a relative path, "
-                    f"not absolute: {key!r}"
-                )
-
-    # Completed-run provenance requirements.
-    status = manifest.get("status")
-    required = _REQUIRED_FOR_STATUS.get(status, [])
-    missing = [field for field in required if not manifest.get(field)]
-    if missing:
-        raise RunStorageError(
-            f"manifest with status={status!r} must carry: "
-            f"{', '.join(missing)} (DATA-011 / S9.11 provenance requirements)"
-        )
+    # Full validation (schema + app rules) before any directory creation.
+    _validate_run_manifest(manifest)
 
     return resolved_run_id
 
@@ -306,16 +372,25 @@ def write_manifest(
 
 
 def load_manifest(run_dir: PathLike) -> Dict[str, Any]:
-    """Read and schema-validate ``manifest.json`` from *run_dir*.
+    """Read and validate ``manifest.json`` from *run_dir*.
 
     *run_dir* may name the run directory (a ``results/<run-id>/`` folder) or
     the manifest file itself; a directory is resolved to its ``manifest.json``
     automatically.
+
+    Round 2 (Group 4): extracts the directory name as ``dir_run_id`` and passes
+    it to ``_validate_run_manifest`` for identity verification, so a manifest
+    whose ``run_id`` field differs from its directory name is rejected on read.
     """
     path = Path(run_dir)
     if path.is_dir():
+        dir_run_id: Optional[str] = path.name
         path = path / MANIFEST_FILE_NAME
-    return dict(read_json(path, schema_kind="run_manifest"))
+    else:
+        dir_run_id = path.parent.name
+    doc = dict(read_json(path, schema_kind="run_manifest"))
+    _validate_run_manifest(doc, dir_run_id=dir_run_id)
+    return doc
 
 
 # ---------------------------------------------------------------------------
