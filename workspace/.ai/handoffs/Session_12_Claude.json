@@ -1,0 +1,80 @@
+{
+  "session": 12,
+  "ai": "Claude",
+  "model": "claude-sonnet-4-6",
+  "effort": "high",
+  "status": "READY_FOR_REVIEW",
+  "base_commit": "fc71f7129f8b0dc49b2c2fc0e94f0e183f62bc30",
+  "final_commit": "1aa27a660d4da9b32a505fbddacd67e7434c1cd8",
+  "branch": "ai/session-12-claude-runs-bundles",
+  "patch_checksum": null,
+  "punch_items": [
+    {
+      "id": "DATA-010",
+      "role": "closure owner",
+      "status": "verified",
+      "evidence": "export_bundle/verify_bundle/import_bundle implemented in pathminer/storage/bundle.py; 37 tests in tests/test_bundle.py all pass; test_round_trip_export_import and test_round_trip_with_run demonstrate an imported bundle reproduces the recorded run byte-for-byte; test_import_bundle_rejects_path_traversal and test_verify_bundle_path_traversal_in_manifest confirm '..' paths raise BundleError; checksum mismatch and missing entry cases verified"
+    },
+    {
+      "id": "DATA-011",
+      "role": "closure owner",
+      "status": "verified",
+      "evidence": "generate_run_id/hash_file/hash_bytes/write_manifest/load_manifest/list_run_ids implemented in pathminer/storage/runs.py; 27 tests in tests/test_run_manifest.py all pass; test_write_manifest_immutability_guard confirms ConflictError on second write; test_write_manifest_all_optional_fields confirms board_hash/input_hashes/tool_version/schema_versions/backend/runtime_s/result_hash/selection_id/scenario_id all accepted; test_load_manifest_validates_on_read confirms schema validation on read"
+    }
+  ],
+  "files": {
+    "added": [
+      "pathminer/storage/runs.py",
+      "pathminer/storage/bundle.py",
+      "tests/test_run_manifest.py",
+      "tests/test_bundle.py"
+    ],
+    "modified": [],
+    "removed": []
+  },
+  "apis_changed": [
+    "pathminer.storage.runs: new module — RunStorageError, MANIFEST_FILE_NAME, generate_run_id, hash_file, hash_bytes, run_dir_for, create_run_dir, write_manifest, load_manifest, list_run_ids",
+    "pathminer.storage.bundle: new module — BundleError, BUNDLE_MANIFEST_NAME, BUNDLE_EXTENSION, export_bundle, verify_bundle, import_bundle"
+  ],
+  "schemas_changed": [],
+  "compatibility_consequences": [],
+  "tests": [
+    {
+      "command": "python3 -m pytest -q tests/test_run_manifest.py tests/test_bundle.py",
+      "exit_code": 0,
+      "result": "64 passed in 0.76s",
+      "runtime_seconds": 0.76
+    },
+    {
+      "command": "python3 -m pytest tests/ --ignore=tests/test_kicad_sexpr.py --ignore=tests/test_stackup.py -k 'not test_installed_wheel'",
+      "exit_code": 0,
+      "result": "775 passed, 1 deselected in 9.13s (baseline was 711 passed; +64 new tests, 0 regressions)",
+      "runtime_seconds": 9.13
+    }
+  ],
+  "decisions": [
+    "Run ID format YYYY-MM-DDTHH-MM-SS-<uuid4-hex[:8]> chosen for chronological string-sort ordering and adequate collision resistance at single-workstation scale",
+    "Immutability enforced via atomic_write_json expected_hash=None (reuses ConflictError) rather than adding a new exception type",
+    "bundle_manifest.json validated programmatically in verify_bundle rather than via the schema registry — it is an internal zip document, not a .pathminer/ persisted file; schema.py is outside this session's write scope",
+    "schemas/ always included in bundles so the archive is self-describing and portable without requiring a matching installed version",
+    "include_results=False and include_reports=False by default — opt-in because results can be voluminous",
+    "verify_bundle runs first and completely before any file is written (import is all-or-nothing per S9.13)"
+  ],
+  "assumptions": [
+    "schema/run_manifest.schema.json already covers all DATA-011 required fields; no amendment was needed",
+    "pathminer.storage.schema.SCHEMA_DIR/SCHEMA_FILES locate all registered schema files for bundle export",
+    "result.json (future session) is included in bundle exports only when present; import is agnostic to its absence",
+    "maps/ subdirectory (S9.11) not yet produced; silently excluded from bundles"
+  ],
+  "deviations": [],
+  "known_issues": [
+    "Pre-existing: tests/test_kicad_sexpr.py and tests/test_stackup.py fail collection under Python 3.9 / pytest 7.x due to @pytest.fixture on @classmethod; not caused by this session",
+    "Pre-existing: test_schema.py::test_installed_wheel_loads_every_schema_and_derives_defaults requires Python >=3.10; excluded on the Python 3.9 machine"
+  ],
+  "dependent_session_impact": [
+    "Session 13 (Headless runner): pathminer.storage.runs.generate_run_id and write_manifest are the intended integration points for recording analysis runs",
+    "Session 20 (Reports/Diagnostics/bundles): pathminer.storage.bundle.export_bundle/import_bundle/verify_bundle are the intended CLI-layer entry points for the 'pathminer bundle' subcommand family",
+    "No breaking changes to any existing API or schema"
+  ],
+  "recommended_next_action": "Coordinator integration review. 4 new files, 0 modified files, 64 passing tests, 0 regressions."
+}
