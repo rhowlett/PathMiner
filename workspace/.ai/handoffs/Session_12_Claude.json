@@ -5,7 +5,7 @@
   "effort": "high",
   "status": "READY_FOR_REVIEW",
   "base_commit": "fc71f7129f8b0dc49b2c2fc0e94f0e183f62bc30",
-  "final_commit": "ee6a2beb2d3b0776d09ff74dbb365e2e86cac01b",
+  "final_commit": "b928cf9aa23636d7b01445903646dedc04f70f56",
   "branch": "ai/session-12-claude-runs-bundles",
   "patch_checksum": null,
   "punch_items": [
@@ -13,7 +13,7 @@
       "id": "DATA-010",
       "role": "closure owner",
       "status": "implemented",
-      "evidence": "export_bundle/verify_bundle/import_bundle implemented in pathminer/storage/bundle.py (v0.6 — repair round 5); 77 tests in tests/test_bundle.py all pass (71 through round-4 + 6 round-5 regression); round-5 regressions cover: run ID case preserved on import (uppercase T in run_id), identical reimport preserves run ID, mixed-case profile filename survives import, alternate-case collision with existing profile rejected, alternate-case completed-run path rejected, uppercase .JSON extension receives schema validation. Status is 'implemented' (not 'verified') because full Done-when ('an imported bundle validates and reproduces the recorded run on another machine') requires the headless runner from Session 13 for live execution evidence; storage layer is complete."
+      "evidence": "export_bundle/verify_bundle/import_bundle implemented in pathminer/storage/bundle.py (v0.7 — repair round 6); 83 tests in tests/test_bundle.py all pass (77 through round-5 + 6 round-6 regression); round-6 regressions cover: incoming lowercase vs existing mixed-case rejected, incoming mixed-case vs existing lowercase rejected, incoming alt-mixed-case vs existing mixed-case rejected, parent-directory alias rejected, run-ID lowercase alias rejected, exact-case reimport of mixed-case profile succeeds. Status is 'implemented' (not 'verified') because full Done-when ('an imported bundle validates and reproduces the recorded run on another machine') requires the headless runner from Session 13 for live execution evidence; storage layer is complete."
     },
     {
       "id": "DATA-011",
@@ -36,7 +36,7 @@
   },
   "apis_changed": [
     "pathminer.storage.runs: new module — RunStorageError, MANIFEST_FILE_NAME, generate_run_id, hash_file, hash_bytes, run_dir_for (validates run_id), create_run_dir (project-root containment + alias check), write_manifest (schema validation before mkdir; run_id consistency; relative paths; full S9.11 provenance including board_path/board_hash/result_hash/tool_version/backend/input_hashes/schema_versions/settings/runtime_s), load_manifest (identity + path + provenance check on read), list_run_ids",
-    "pathminer.storage.bundle: new module — BundleError, BUNDLE_MANIFEST_NAME, BUNDLE_EXTENSION, _canonical_archive_path (new), export_bundle (all-files containment check), verify_bundle (required entries; all application-path fields in project.json; _validate_run_manifest for run manifests; input-hash dependency check with _canonicalize_input_ref; result.json schema; canonical paths; backslash and drive-relative path rejection; case-insensitive duplicate detection; lowercase normalisation in _classify_archive_path; round 5: lower().endswith('.json') for uppercase extension handling), import_bundle (whole-run immutability; rename failure recovery with prior-bytes restoration; single-open staged atomic; round 5: original archive_path as destination preserving run ID case; comparison_key for classification only; os.listdir() alternate-case collision detection)"
+    "pathminer.storage.bundle: new module — BundleError, BUNDLE_MANIFEST_NAME, BUNDLE_EXTENSION, _canonical_archive_path (new), export_bundle (all-files containment check), verify_bundle (required entries; all application-path fields in project.json; _validate_run_manifest for run manifests; input-hash dependency check with _canonicalize_input_ref; result.json schema; canonical paths; backslash and drive-relative path rejection; case-insensitive duplicate detection; lowercase normalisation in _classify_archive_path; round 5: lower().endswith('.json') for uppercase extension handling), import_bundle (whole-run immutability; rename failure recovery with prior-bytes restoration; single-open staged atomic; round 5: original archive_path as destination preserving run ID case; comparison_key for classification only; round 6: _check_alternate_case_collision (new helper) walks every path component via os.listdir() — symmetric collision detection: incoming lowercase vs existing mixed-case, incoming mixed-case vs existing lowercase, parent-directory aliases, run-ID aliases)"
   ],
   "schemas_changed": [
     "schema/run_manifest.schema.json: added 'settings' property (Group 4 repair — additionalProperties:false previously rejected manifests carrying solver settings). Round 4: no schema changes — 'package_version' and 'solver_version' were already present in the schema; only the Python validation code was tightened to require them for succeeded runs."
@@ -46,14 +46,14 @@
     {
       "command": "python3.12 -m pytest -q tests/test_run_manifest.py tests/test_bundle.py",
       "exit_code": 0,
-      "result": "135 passed, 1 warning in 1.84s (58 test_run_manifest.py + 77 test_bundle.py; round 5 +6)",
-      "runtime_seconds": 1.84
+      "result": "141 passed, 1 warning in 2.22s (58 test_run_manifest.py + 83 test_bundle.py; round 6 +6)",
+      "runtime_seconds": 2.22
     },
     {
       "command": "python3.12 -m pytest",
       "exit_code": 0,
-      "result": "967 passed, 1 warning in 25.18s (baseline 896; round 1 +27; round 2 +19; round 3 +11; round 4 +8; round 5 +6; 0 regressions)",
-      "runtime_seconds": 25.18
+      "result": "973 passed, 1 warning in 24.69s (baseline 896; round 1 +27; round 2 +19; round 3 +11; round 4 +8; round 5 +6; round 6 +6; 0 regressions)",
+      "runtime_seconds": 24.69
     },
     {
       "command": "python3.12 tools/pcb_trace_resistance.py --selftest",
@@ -86,5 +86,5 @@
     "Session 20 (Reports/Diagnostics/bundles): pathminer.storage.bundle.export_bundle/import_bundle/verify_bundle are the intended CLI-layer entry points for the 'pathminer bundle' subcommand family",
     "No breaking changes to any existing API or schema"
   ],
-  "recommended_next_action": "Coordinator integration review. 4 changed files (runs.py, bundle.py, test_run_manifest.py, test_bundle.py), 967 clean passing tests, 0 regressions, legacy selftest 118/118."
+  "recommended_next_action": "Coordinator integration review. 4 changed files (runs.py, bundle.py, test_run_manifest.py, test_bundle.py), 973 clean passing tests, 0 regressions, legacy selftest 118/118."
 }
