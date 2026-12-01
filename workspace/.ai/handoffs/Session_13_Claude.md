@@ -1,122 +1,135 @@
 # Session 13 — AI Handoff
 
-- Status: READY_FOR_REVIEW
+- Status: READY_FOR_REVIEW (repair round 1 applied)
 - AI / model / speed / effort: Claude / claude-opus-4-8 / not-applicable / extra
 - Branch / worktree: `ai/session-13-claude-headless-runner`
-- Base commit: `26cef13dc54f7a343b0e0e261b8e91fc665bb4fb`
-- Final commit: `a2c90ee75a99080abf37920d8a0d19e7b92feda1`
-- Patch or commit checksum: n/a (two local commits on the session branch: implementation `a2c90ee`, then this handoff)
+- Base commit: `26cef13dc54f7a343b0e0e261b8e91fc665bb4fb` (unchanged)
+- Final commit: `221d0e6c023f3e30bc5ceca5298d70d900fdbb5f`
+- Patch or commit checksum: n/a (commits on the session branch: impl `a2c90ee`, handoffs `4189842`, repair `221d0e6`, then this handoff update)
 
 ## Objective
 
-Build GUI-independent orchestration with cancellable jobs, graph/factorization
-reuse, and model-selection metadata. Deliverables: headless analysis service,
+GUI-independent orchestration with cancellable jobs, graph/factorization reuse,
+and model-selection metadata. Deliverables: headless analysis service,
 factorization cache keyed by effective model, progress/cancellation contract,
 selection-reason metadata.
 
-## Implementation note (written before coding)
+## Repair round 1 (coordinator REPAIRS REQUIRED) — all three groups addressed
 
-The Session 09 contracts already laid out the shape: `models.job.JobState` is the
-pure immutable job snapshot ("execution and scheduling belong to the
-analysis/CLI layers"); `models.result.AnalysisResult` is the canonical result;
-`core.network.ResistorNetwork`/`TwoTerminalResult` the network and solve;
-`analysis.model_selection.ModelChoice` (Session 07) the explainable selection.
-Session 13 therefore composes rather than re-implements:
+Failing regression tests were written first for each defect (each reproduced on
+the pre-repair code), then the fix applied.
 
-- **ARCH-007** is purely a *reuse* improvement. v0.13's `analyse_net` already
-  built one graph per `(zone_model, pitch)` but re-ran a full `network_resistance`
-  solve per pair. `FactorizedNetwork` factors each connected component **once**
-  and back-solves each pair cheaply. Effective resistance is ground-independent,
-  so one factorization against a fixed ground answers every pair.
-- **Numerical fidelity** comes from reusing `core.solver._prepare` for component
-  restriction, validation, and `sorted(component, key=str)` node ordering, so the
-  factorized answer and every error match the per-pair dispatcher.
+1. **Cache validity + snapshot coherence** (`resistance.py`).
+   - `effective_model_key(..., *, revision, pitch=None)` — **`revision` is now a
+     required** immutable electrical-input token folded into the key (4-tuple
+     `(net, model, pitch, revision)`); `None` raises. Reuse is valid only when
+     topology AND edge values are unchanged (S8.18). `network_fingerprint(net)`
+     derives a revision from a built network. Reuse for unchanged inputs is
+     preserved — caching is not disabled.
+   - `FactorizedNetwork` is now a coherent **immutable snapshot**: it snapshots
+     the equipotential canonicalization at construction instead of holding a live
+     `network.canonical`, so a later `source.merge(...)` can no longer mix
+     snapshot edges with new node identity. Exposes `.fingerprint`.
+2. **Job lifecycle** (`jobs.py`).
+   - Observer callbacks are isolated (`Job.observer_errors`) and run outside the
+     state lock, so a raising observer never strands a job in RUNNING.
+   - The `PENDING → RUNNING` claim is **atomic** under the lock, so two concurrent
+     `run()` callers execute the work at most once (loser raises `JobError`).
+3. **Empty analysis** (`resistance.py`).
+   - `resistance_result` and `make_resistance_analysis` reject empty `pairs` with
+     a named `ValueError` instead of reporting PASS/`converged=True` for zero
+     solves.
+
+Also corrected the handoff test counts (prior `36+21+17` was inconsistent),
+kept PWR-002 as a contribution (not closed), and added an explicit non-claim on
+DATA-010 cross-machine reproduction.
 
 ## Punch-list status
 
 | ID | Role | Status | Evidence |
 |---|---|---|---|
-| ARCH-007 | closure owner | verified | Factor once per component (dense LU / SciPy splu / CG fallback), back-solve each pair. Benchmark: 630 pairs on a 36-node net — per-pair 233.1 ms vs factorized 18.6 ms (**12.6×**), `factor_count=1`, `reuse_count=629`, max rel err **3.85e-15**. `tests/test_factorization_reuse.py` (36 tests) asserts factor-once/reuse, one `_build_factor` per component (monkeypatched), and parity with `core.solver.two_terminal_resistance` across series/parallel/bridge/ladder/grid and dense/scipy/cg. Left `verified` (not `closed`) — only the coordinator closes. |
-| PWR-002 | contributor (runner slice) | implemented | `resistance_result`/`make_resistance_analysis` carry the `ModelChoice` reason + retained warnings into the runner's `AnalysisResult` (assumptions/warnings) and drop confidence to LOW on a warned model. PWR-002 stays **open** (closure in Session 21; GUI reason/override in Sessions 18–19). Selection policy itself unchanged. |
+| ARCH-007 | closure owner | verified | Factor once per component (dense LU / SciPy splu / CG fallback), back-solve each pair. Benchmark: 630 pairs on a 36-node net — 233.1 ms per-pair vs 18.6 ms factorized (**12.6×**), `factor_count=1`, `reuse_count=629`, max rel err **3.85e-15**. `tests/test_factorization_reuse.py` (33) covers factor-once/reuse, one `_build_factor` per component, parity across series/parallel/bridge/ladder/grid and dense/scipy/cg, **and** the immutable-snapshot repair. `verified` not `closed` — coordinator closes. |
+| PWR-002 | contributor (runner slice) | implemented | Runner result carries the `ModelChoice` reason + warnings (assumptions/warnings), confidence→LOW on a warned model. PWR-002 stays **open** (closes Session 21; GUI reason/override Sessions 18–19). Selection policy unchanged. |
 
 ## Changes
 
 - Files added: `pathminer/analysis/resistance.py`, `pathminer/analysis/runner.py`,
   `pathminer/analysis/jobs.py`, `tests/test_factorization_reuse.py`,
   `tests/test_runner.py`, `tests/test_jobs.py`
-- Files modified: none
+- Files modified: none (repair round 1 edited the added files in place)
 - Files removed: none
 - Public APIs changed (all additive, new modules):
   - `analysis.resistance`: `RESISTANCE_ANALYSIS_TYPE`, `FactorizedNetwork`
-    (`.resistance`, `.solve_pairs`, `factor_count`/`solve_count`/`reuse_count`),
-    `FactorizationCache` (`.factorized`, `hits`/`misses`), `effective_model_key`,
-    `PairResistance`, `resistance_result`, `make_resistance_analysis`.
-  - `analysis.jobs`: `JobCancelled`, `Cancellation`, `Progress`, `Job`, `Work`,
-    `ProgressObserver`.
-  - `analysis.runner`: `RunnerError`, `AnalysisRunner` (`register`/`unregister`/
-    `registered`/`analysis_for`/`create_job`/`run`).
+    (`.resistance`, `.solve_pairs`, `.fingerprint`, counters), `network_fingerprint`,
+    `FactorizationCache`, `effective_model_key(net, choice, *, revision, pitch=None)`
+    (revision required; 4-tuple), `PairResistance`, `resistance_result` (rejects
+    empty), `make_resistance_analysis` (rejects empty / cache without key).
+  - `analysis.jobs`: `JobCancelled`, `Cancellation`, `Progress`, `Job`
+    (`.observer_errors`, atomic claim, isolated observers), `Work`, `ProgressObserver`.
+  - `analysis.runner`: `RunnerError`, `AnalysisRunner`.
 - Schemas/migrations changed: none
-- Compatibility consequences: additive only; no existing API/schema/default/unit/
-  tolerance/numerical behavior changed. `FactorizedNetwork` reuses
-  `core.solver._prepare` (a `_`-prefixed helper) for exact parity; **no core files
-  modified** (out of scope).
+- Compatibility consequences: additive only; no existing/integrated API, schema,
+  default, unit, tolerance, or numerical behavior changed. Repair round 1's
+  signature change (`effective_model_key` revision) affects only Session-13-owned
+  APIs not yet consumed by an integrated session. `FactorizedNetwork` reuses
+  `core.solver._prepare` for exact parity; **no core files modified**.
 
 ## Verification
 
 | Command | Exit | Result/counts | Runtime | Notes |
 |---|---:|---|---:|---|
-| `python3 -m pytest -q tests/test_runner.py tests/test_factorization_reuse.py tests/test_jobs.py` | 0 | 57 passed (fact 36, jobs 21, runner 17) | ~0.4s | required command; 2 scipy-only tests ran (scipy present) |
-| `python3 -m pytest -q` | 0 | 1030 passed, 1 warning | ~12.9s | baseline 973; +57; 0 regressions. Warning = pre-existing zipfile dup-name in test_bundle.py |
+| `python3 -m pytest -q tests/test_runner.py tests/test_factorization_reuse.py tests/test_jobs.py` | 0 | 73 passed (fact 33, jobs 21, runner 19) | ~1.9s | required command; 2 scipy-only tests ran |
+| `python3 -m pytest -q` | 0 | 1046 passed, 1 warning | ~19.1s | baseline 973; +73; 0 regressions. Warning = pre-existing zipfile dup-name in test_bundle.py |
 | `python3 tools/pcb_trace_resistance.py --selftest` | 0 | 118/118 checks passed | — | v0.13 numerical behavior preserved |
 
 ## Decisions and assumptions
 
 - Per-component lazy factorization via `core.solver._prepare` → exact validation,
   ordering, and error parity with the per-pair solver (parity measured 3.85e-15).
-- Dense factorization = pure-Python LU with partial pivoting (ADR-003 path keeps
-  factorization reuse with no NumPy); raises the same `singular network matrix`
-  message as `solve_dense`. Sparse regime = SciPy `splu`; CG has no reusable
-  factor (edge list cached, each pair re-solves — documented fallback).
-- Runner is generic over `work(scenario, progress) -> AnalysisResult`; the real
-  board→result wiring belongs to Sessions 14/18/20.
-- `Job` advances by producing **new** `JobState` snapshots (never mutating),
-  enforcing `ALLOWED_TRANSITIONS` via `JobState.advance`.
-- Cancellation is cooperative + thread-safe; cancel-before-start → CANCELLED
-  without running; cancel observed before commit wins over success.
-- `resistance_result` default verdict PASS = "computed without error" (resistance
-  analysis has no power/voltage verdict in v0.13; overridable). Confidence MEDIUM,
-  LOW when the selection carried a warning.
-- Assumes `core.solver._prepare` stays the dispatcher's validation/ordering helper;
-  SciPy/NumPy remain optional accelerators.
+- Dense factorization = pure-Python LU (ADR-003 path keeps reuse without NumPy),
+  same `singular network matrix` error as `solve_dense`; sparse = SciPy `splu`;
+  CG caches the component edge list but re-solves each pair (documented fallback).
+- Cache validity (S8.18): key carries a required immutable `revision`; the cache
+  trusts the key (it cannot inspect a network it did not build), so the revision
+  is mandatory. `network_fingerprint` is the fallback revision source.
+- Snapshot coherence: `FactorizedNetwork` snapshots canonicalization at
+  construction; source mutation cannot change its answers.
+- Job: atomic PENDING→RUNNING claim (one work execution under contention);
+  observers isolated and outside the lock.
+- Empty analysis rejected with a named error; non-empty result still `converged=True`.
+- Runner generic over `work(scenario, progress)`; board/report wiring is later.
+- Verdict default PASS = "computed"; confidence LOW when selection warned.
+- Assumes downstream can produce an immutable per-net input revision; SciPy/NumPy
+  optional; `_prepare` stays the dispatcher's helper.
 
 ## Deviations, known failures, or incomplete work
 
-- ARCH-007 punch status `verified` (Done-when demonstrated), not `closed` —
-  coordinator closes at integration.
-- No `documents/change_log.md`/docs edits: outside this session's owned write scope.
-- CG fallback reuses only the component edge list, not a factorization (not
-  reachable here — scipy installed). `FactorizedNetwork` reports the factored
-  component's node/edge counts (differs from whole-graph counts only with islands).
+- ARCH-007 punch status `verified`, not `closed` — coordinator closes at integration.
+- Repair round 1 changed a Session-13-owned signature (`effective_model_key`
+  revision) — acceptable as the fix for the S8.18 defect; no integrated consumer yet.
+- No `documents/change_log.md`/docs edits (outside owned scope).
+- CG fallback reuses only the edge list, not a factorization (not reachable here).
+- **No DATA-010 claim:** this generic runner does not demonstrate Session 12's
+  cross-machine bundle reproduction; that is unrelated and not asserted.
 
 ## Impact on dependent sessions
 
 - **Session 15 (CLI):** `AnalysisRunner.run(scenario) -> JobState` is the headless
-  entry; map `JobStatus` to exit codes. `make_resistance_analysis` builds the
-  registered resistance analysis.
-- **Session 18 (Analysis config/path unification):** build the real
-  `build_network` from BoardSource + builders + resolved overrides; key the
-  `FactorizationCache` with `effective_model_key(net, choice, pitch)` for
-  per-(net, model, pitch) reuse across what-if sweeps; register on `AnalysisRunner`.
+  entry; map `JobStatus` to exit codes.
+- **Session 18 (Analysis config):** build the real `build_network`; key the
+  `FactorizationCache` with `effective_model_key(net, choice,
+  revision=<board/override fingerprint or network_fingerprint(net)>, pitch=pitch)`.
+  The required `revision` is the S8.18 reuse guard — it must change when topology
+  or any edge value changes.
 - **Session 21 (Resistance v1 / PWR-002 closure):** selection reason/warnings now
-  reach `AnalysisResult`; wire the GUI reason/override and close PWR-002; revisit
-  resistance verdict semantics when power verdicts land.
+  reach `AnalysisResult`; wire the GUI reason/override and close PWR-002.
 - **`core.solver` owning session:** consider promoting `_prepare` to public or
   adding a factor/back-solve API; `FactorizedNetwork` would adopt it unchanged.
-- No breaking changes to any existing API or schema.
+- No breaking changes to any integrated API or schema.
 
 ## Recommended next action
 
-Coordinator integration review. 6 added files, 1030 passing tests (baseline 973,
-+57, 0 regressions), legacy selftest 118/118, ARCH-007 Done-when demonstrated.
-Optional paired-model read-only review of the factorization math and cancellation
-semantics. Do not mark INTEGRATED — coordinator only.
+Coordinator integration review of repair round 1. 6 added files, 1046 passing
+tests (baseline 973, +73, 0 regressions), legacy selftest 118/118, ARCH-007
+Done-when demonstrated. All three repair groups fixed with failing-first
+regression tests. Do not mark INTEGRATED — coordinator only.
