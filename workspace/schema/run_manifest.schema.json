@@ -37,6 +37,10 @@
     "status": {
       "enum": ["succeeded", "failed", "cancelled"]
     },
-    "result_hash": { "type": "string" }
+    "result_hash": { "type": "string" },
+    "settings": {
+      "type": "object",
+      "description": "Effective solver/analysis settings used for this run (DATA-011). Arbitrary key-value pairs; exact shape defined by the analysis layer."
+    }
   }
 }

@@ -1,0 +1,90 @@
+{
+  "session": 12,
+  "ai": "Claude",
+  "model": "claude-sonnet-4-6",
+  "effort": "high",
+  "status": "READY_FOR_REVIEW",
+  "base_commit": "fc71f7129f8b0dc49b2c2fc0e94f0e183f62bc30",
+  "final_commit": "b928cf9aa23636d7b01445903646dedc04f70f56",
+  "branch": "ai/session-12-claude-runs-bundles",
+  "patch_checksum": null,
+  "punch_items": [
+    {
+      "id": "DATA-010",
+      "role": "closure owner",
+      "status": "implemented",
+      "evidence": "export_bundle/verify_bundle/import_bundle implemented in pathminer/storage/bundle.py (v0.7 — repair round 6); 83 tests in tests/test_bundle.py all pass (77 through round-5 + 6 round-6 regression); round-6 regressions cover: incoming lowercase vs existing mixed-case rejected, incoming mixed-case vs existing lowercase rejected, incoming alt-mixed-case vs existing mixed-case rejected, parent-directory alias rejected, run-ID lowercase alias rejected, exact-case reimport of mixed-case profile succeeds. Status is 'implemented' (not 'verified') because full Done-when ('an imported bundle validates and reproduces the recorded run on another machine') requires the headless runner from Session 13 for live execution evidence; storage layer is complete."
+    },
+    {
+      "id": "DATA-011",
+      "role": "closure owner",
+      "status": "implemented",
+      "evidence": "generate_run_id/hash_file/hash_bytes/write_manifest/load_manifest/list_run_ids implemented in pathminer/storage/runs.py (v0.5 — repair round 4); 58 tests in tests/test_run_manifest.py all pass (54 through round-3 + 4 round-4 regression); round-4 regressions cover: succeeded run missing package_version rejected on write, solver_version presence required for succeeded runs, input_hashes keys with backslashes rejected, input_hashes keys with dot components (including leading './' prefix) rejected. Status is 'implemented' (not 'verified') because full Done-when ('a report can identify exactly which run produced it') requires the report consumer from Session 20; storage layer is complete."
+    }
+  ],
+  "files": {
+    "added": [
+      "pathminer/storage/runs.py",
+      "pathminer/storage/bundle.py",
+      "tests/test_run_manifest.py",
+      "tests/test_bundle.py"
+    ],
+    "modified": [
+      "schema/run_manifest.schema.json"
+    ],
+    "removed": []
+  },
+  "apis_changed": [
+    "pathminer.storage.runs: new module — RunStorageError, MANIFEST_FILE_NAME, generate_run_id, hash_file, hash_bytes, run_dir_for (validates run_id), create_run_dir (project-root containment + alias check), write_manifest (schema validation before mkdir; run_id consistency; relative paths; full S9.11 provenance including board_path/board_hash/result_hash/tool_version/backend/input_hashes/schema_versions/settings/runtime_s), load_manifest (identity + path + provenance check on read), list_run_ids",
+    "pathminer.storage.bundle: new module — BundleError, BUNDLE_MANIFEST_NAME, BUNDLE_EXTENSION, _canonical_archive_path (new), export_bundle (all-files containment check), verify_bundle (required entries; all application-path fields in project.json; _validate_run_manifest for run manifests; input-hash dependency check with _canonicalize_input_ref; result.json schema; canonical paths; backslash and drive-relative path rejection; case-insensitive duplicate detection; lowercase normalisation in _classify_archive_path; round 5: lower().endswith('.json') for uppercase extension handling), import_bundle (whole-run immutability; rename failure recovery with prior-bytes restoration; single-open staged atomic; round 5: original archive_path as destination preserving run ID case; comparison_key for classification only; round 6: _check_alternate_case_collision (new helper) walks every path component via os.listdir() — symmetric collision detection: incoming lowercase vs existing mixed-case, incoming mixed-case vs existing lowercase, parent-directory aliases, run-ID aliases)"
+  ],
+  "schemas_changed": [
+    "schema/run_manifest.schema.json: added 'settings' property (Group 4 repair — additionalProperties:false previously rejected manifests carrying solver settings). Round 4: no schema changes — 'package_version' and 'solver_version' were already present in the schema; only the Python validation code was tightened to require them for succeeded runs."
+  ],
+  "compatibility_consequences": [],
+  "tests": [
+    {
+      "command": "python3.12 -m pytest -q tests/test_run_manifest.py tests/test_bundle.py",
+      "exit_code": 0,
+      "result": "141 passed, 1 warning in 2.22s (58 test_run_manifest.py + 83 test_bundle.py; round 6 +6)",
+      "runtime_seconds": 2.22
+    },
+    {
+      "command": "python3.12 -m pytest",
+      "exit_code": 0,
+      "result": "973 passed, 1 warning in 24.69s (baseline 896; round 1 +27; round 2 +19; round 3 +11; round 4 +8; round 5 +6; round 6 +6; 0 regressions)",
+      "runtime_seconds": 24.69
+    },
+    {
+      "command": "python3.12 tools/pcb_trace_resistance.py --selftest",
+      "exit_code": 0,
+      "result": "118/118 checks passed",
+      "runtime_seconds": null
+    }
+  ],
+  "decisions": [
+    "Run ID format YYYY-MM-DDTHH-MM-SS-<uuid4-hex[:8]> chosen for chronological string-sort ordering and adequate collision resistance at single-workstation scale",
+    "Immutability enforced via atomic_write_json expected_hash=None (reuses ConflictError) rather than adding a new exception type",
+    "bundle_manifest.json validated programmatically in _validate_bundle_manifest_shape/_verify_zip rather than via the schema registry — it is an internal zip document, not a .pathminer/ persisted file; schema.py is outside this session's write scope",
+    "'schemas' removed from _BUNDLED_SUBDIRS: canonical SCHEMA_DIR schemas are always exported, so .pathminer/schemas/ would create duplicate archive paths on re-export (Group 5 repair)",
+    "include_results=False and include_reports=False by default — opt-in because results can be voluminous",
+    "Single-open import: zip opened once; _verify_zip verifies and reads all bytes into memory; zip closed before any write; staging uses mkstemp+fsync+os.replace (Group 3 repair)"
+  ],
+  "assumptions": [
+    "pathminer.storage.schema.SCHEMA_DIR/SCHEMA_FILES locate all registered schema files for bundle export",
+    "result.json (future session) is included in bundle exports only when present; import is agnostic to its absence",
+    "maps/ subdirectory (S9.11) not yet produced; _collect_dir picks it up automatically when it exists"
+  ],
+  "deviations": [
+    "schema/run_manifest.schema.json modified to add 'settings' field (Group 4 repair, within coordinator-specified write scope for the repair round)"
+  ],
+  "known_issues": [
+    "UserWarning from Python zipfile module when regression test deliberately writes a duplicate zip entry — expected; not a product warning"
+  ],
+  "dependent_session_impact": [
+    "Session 13 (Headless runner): pathminer.storage.runs.generate_run_id and write_manifest are the intended integration points; write_manifest requires for succeeded runs: board_path (non-empty relative path), board_hash, result_hash, tool_version, backend (all non-empty), plus package_version (non-empty) and solver_version (may be empty string), plus input_hashes, schema_versions, settings, runtime_s (must be present); input_hashes keys must be canonical relative POSIX paths (no leading './', no '..', no backslashes)",
+    "Session 20 (Reports/Diagnostics/bundles): pathminer.storage.bundle.export_bundle/import_bundle/verify_bundle are the intended CLI-layer entry points for the 'pathminer bundle' subcommand family",
+    "No breaking changes to any existing API or schema"
+  ],
+  "recommended_next_action": "Coordinator integration review. 4 changed files (runs.py, bundle.py, test_run_manifest.py, test_bundle.py), 973 clean passing tests, 0 regressions, legacy selftest 118/118."
+}
