@@ -5,7 +5,7 @@
   "effort": "high",
   "status": "READY_FOR_REVIEW",
   "base_commit": "fc71f7129f8b0dc49b2c2fc0e94f0e183f62bc30",
-  "final_commit": "0991d994417c8f96321b9f6da3a4827501fd5f04",
+  "final_commit": "e545d4dd73f77efe4b9934c37cb64f88bcfb70d9",
   "branch": "ai/session-12-claude-runs-bundles",
   "patch_checksum": null,
   "punch_items": [
@@ -13,13 +13,13 @@
       "id": "DATA-010",
       "role": "closure owner",
       "status": "implemented",
-      "evidence": "export_bundle/verify_bundle/import_bundle implemented in pathminer/storage/bundle.py (v0.3 — repair round 2); 64 tests in tests/test_bundle.py all pass (36 original + 19 round-1 + 9 round-2 regression); round-2 regressions cover canonical-path enforcement, required-entries policy, result.json schema validation, kicad_project absolute-path check, run manifest identity, whole-run immutability, rename failure recovery, and symlinked-parent-directory export rejection. Status is 'implemented' (not 'verified') because full Done-when ('an imported bundle validates and reproduces the recorded run on another machine') requires the headless runner from Session 13 for live execution evidence; storage layer is complete."
+      "evidence": "export_bundle/verify_bundle/import_bundle implemented in pathminer/storage/bundle.py (v0.4 — repair round 3); 75 tests in tests/test_bundle.py all pass (36 original + 19 round-1 + 9 round-2 + 11 round-3 regression); round-3 regressions cover: backslash and drive-relative path rejection in _safe_archive_path; full application validation (_validate_run_manifest) in _verify_zip replacing hand-written identity check; default_profile absolute-path check in project.json; input-hash dependency check (bundled files must be present with matching checksums). Status is 'implemented' (not 'verified') because full Done-when ('an imported bundle validates and reproduces the recorded run on another machine') requires the headless runner from Session 13 for live execution evidence; storage layer is complete."
     },
     {
       "id": "DATA-011",
       "role": "closure owner",
       "status": "implemented",
-      "evidence": "generate_run_id/hash_file/hash_bytes/write_manifest/load_manifest/list_run_ids implemented in pathminer/storage/runs.py (v0.3 — repair round 2); 56 tests in tests/test_run_manifest.py all pass (27 original + 9 round-1 + 20 round-2 regression); round-2 regressions cover no-filesystem-mutation-on-schema-failure, load-side identity/absolute-path/provenance checks, all five new required provenance fields for succeeded (backend, input_hashes, schema_versions, settings, runtime_s), and symlink escape on create_run_dir. Status is 'implemented' (not 'verified') because full Done-when ('a report can identify exactly which run produced it') requires the report consumer from Session 20; storage layer is complete."
+      "evidence": "generate_run_id/hash_file/hash_bytes/write_manifest/load_manifest/list_run_ids implemented in pathminer/storage/runs.py (v0.4 — repair round 3); 60 tests in tests/test_run_manifest.py all pass (27 original + 9 round-1 + 20 round-2 + 4 round-3 regression); round-3 regressions cover: board_path required for succeeded runs, load-side board_path check, results_dir symlink escape rejected before mkdir, symlink alias inside results/ rejected after mkdir. Status is 'implemented' (not 'verified') because full Done-when ('a report can identify exactly which run produced it') requires the report consumer from Session 20; storage layer is complete."
     }
   ],
   "files": {
@@ -35,8 +35,8 @@
     "removed": []
   },
   "apis_changed": [
-    "pathminer.storage.runs: new module — RunStorageError, MANIFEST_FILE_NAME, generate_run_id, hash_file, hash_bytes, run_dir_for (validates run_id), create_run_dir (symlink containment check), write_manifest (schema validation before mkdir; run_id consistency; relative paths; full S9.11 provenance including backend/input_hashes/schema_versions/settings/runtime_s), load_manifest (identity + path + provenance check on read), list_run_ids",
-    "pathminer.storage.bundle: new module — BundleError, BUNDLE_MANIFEST_NAME, BUNDLE_EXTENSION, _canonical_archive_path (new), export_bundle (all-files containment check), verify_bundle (required entries; kicad_project check; run manifest identity; result.json schema; canonical paths), import_bundle (whole-run immutability; rename failure recovery with prior-bytes restoration; single-open staged atomic)"
+    "pathminer.storage.runs: new module — RunStorageError, MANIFEST_FILE_NAME, generate_run_id, hash_file, hash_bytes, run_dir_for (validates run_id), create_run_dir (project-root containment + alias check), write_manifest (schema validation before mkdir; run_id consistency; relative paths; full S9.11 provenance including board_path/board_hash/result_hash/tool_version/backend/input_hashes/schema_versions/settings/runtime_s), load_manifest (identity + path + provenance check on read), list_run_ids",
+    "pathminer.storage.bundle: new module — BundleError, BUNDLE_MANIFEST_NAME, BUNDLE_EXTENSION, _canonical_archive_path (new), export_bundle (all-files containment check), verify_bundle (required entries; all application-path fields in project.json; _validate_run_manifest for run manifests; input-hash dependency check; result.json schema; canonical paths; backslash and drive-relative path rejection), import_bundle (whole-run immutability; rename failure recovery with prior-bytes restoration; single-open staged atomic)"
   ],
   "schemas_changed": [
     "schema/run_manifest.schema.json: added 'settings' property (Group 4 repair — additionalProperties:false previously rejected manifests carrying solver settings)"
@@ -46,14 +46,14 @@
     {
       "command": "python3.12 -m pytest -q tests/test_run_manifest.py tests/test_bundle.py",
       "exit_code": 0,
-      "result": "110 passed, 1 warning in 1.76s",
-      "runtime_seconds": 1.76
+      "result": "121 passed, 1 warning in 1.64s",
+      "runtime_seconds": 1.64
     },
     {
       "command": "python3.12 -m pytest",
       "exit_code": 0,
-      "result": "942 passed, 1 warning in 25.04s (baseline 896; round 1 +27; round 2 +19; 0 regressions)",
-      "runtime_seconds": 25.04
+      "result": "953 passed, 1 warning in 17.83s (baseline 896; round 1 +27; round 2 +19; round 3 +11; 0 regressions)",
+      "runtime_seconds": 17.83
     },
     {
       "command": "python3.12 tools/pcb_trace_resistance.py --selftest",

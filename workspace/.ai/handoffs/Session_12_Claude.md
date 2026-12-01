@@ -6,7 +6,7 @@
 **Effort:** high
 **Branch:** `ai/session-12-claude-runs-bundles`
 **Base commit:** `fc71f7129f8b0dc49b2c2fc0e94f0e183f62bc30`
-**Final commit:** `0991d994417c8f96321b9f6da3a4827501fd5f04`
+**Final commit:** `e545d4dd73f77efe4b9934c37cb64f88bcfb70d9`
 **Status:** READY_FOR_REVIEW
 
 ---
@@ -31,6 +31,38 @@
 - DATA-011: "a report can identify exactly which run produced it" — requires the report consumer (Session 20) to demonstrate round-trip identity.
 
 The storage layer itself is complete and fully tested.
+
+---
+
+## Repair Round 3 (Coordinator Re-Review)
+
+Three areas repaired. Regression tests added for each.
+
+### Area 1 — Apply shared application validation during bundle verification
+
+**Defects fixed:**
+- `_verify_zip` only checked run manifest identity (run_id vs dir name); other application rules (absolute board_path, missing provenance, board_path required) were not enforced → replaced hand-written identity check with `_runs._validate_run_manifest(doc, dir_run_id=...)`, which applies the full shared validation path (identity + path safety + provenance)
+- `_verify_zip` only checked `kicad_project` in `project.json`; `default_profile` was not checked → expanded to check all `_PROJECT_APP_PATH_FIELDS` (`kicad_project`, `default_profile`)
+- `_verify_zip` did not verify input-hash dependencies; a bundle could list a profile file in `input_hashes` that was absent from the bundle → added input-hash dependency check: for each run manifest, project-local files in `input_hashes` (profiles/, selections/, paths/, components/, signals/) must be present in the bundle with matching checksums
+
+**Regression tests:** `test_regression_run_manifest_app_validation_in_verify`, `test_regression_run_manifest_missing_board_path_rejected_by_verify`, `test_regression_project_default_profile_absolute_rejected`, `test_regression_input_hash_missing_bundled_file_rejected`, `test_regression_input_hash_bundled_file_hash_mismatch_rejected`
+
+### Area 2 — Complete portable path handling
+
+**Defects fixed:**
+- `_safe_archive_path` split on backslashes but did not reject them; `profiles\default.json` passed silently → now rejects any path containing a backslash (the canonical archive format uses POSIX forward slashes only)
+- `_safe_archive_path` did not detect Windows drive-relative paths like `C:relative.json`; `ntpath.isabs` returns False for these → now explicitly rejected (len >= 2, `path[1] == ':'`, `path[0].isalpha()`)
+- `create_run_dir` only checked run directory containment inside `results/`; if `results/` itself was a symlink outside the project, runs were written outside the project → now checks `results_dir.resolve()` is within `layout.root.resolve()` BEFORE mkdir
+- `create_run_dir` did not detect symlink aliases inside `results/` (e.g. `results/alias` → `results/actual`); the resolved path was inside `results/` but the name differed → after mkdir, now verifies `resolved.parent == results_resolved` AND `resolved.name == run_id`
+
+**Regression tests:** `test_regression_safe_archive_path_rejects_backslash`, `test_regression_safe_archive_path_rejects_drive_relative`, `test_regression_results_dir_symlink_escapes_project_root_rejected`, `test_regression_run_alias_inside_results_rejected`
+
+### Area 3 — Finish provenance contract
+
+**Defects fixed:**
+- `board_path` was not in `_REQUIRED_NON_EMPTY['succeeded']`; a succeeded manifest with `board_hash` but no `board_path` was silently accepted → `board_path` added to `_REQUIRED_NON_EMPTY['succeeded']`; enforced on both write and read
+
+**Regression tests:** `test_regression_succeeded_requires_board_path`, `test_regression_load_manifest_rejects_missing_board_path`
 
 ---
 
@@ -138,10 +170,10 @@ Five defect groups were repaired. Regression tests added for each.
 
 **Added:**
 
-- `pathminer/storage/runs.py` — DATA-011 implementation (v0.3 — repair round 2)
-- `pathminer/storage/bundle.py` — DATA-010 implementation (v0.3 — repair round 2)
-- `tests/test_run_manifest.py` — 56 tests (27 original + 9 round-1 regression + 20 round-2 regression)
-- `tests/test_bundle.py` — 64 tests (36 original + 19 round-1 regression + 9 round-2 regression)
+- `pathminer/storage/runs.py` — DATA-011 implementation (v0.4 — repair round 3)
+- `pathminer/storage/bundle.py` — DATA-010 implementation (v0.4 — repair round 3)
+- `tests/test_run_manifest.py` — 60 tests (27 original + 9 round-1 regression + 20 round-2 regression + 4 round-3 regression)
+- `tests/test_bundle.py` — 75 tests (36 original + 19 round-1 regression + 9 round-2 regression + 11 round-3 regression)
 
 **Modified:**
 
@@ -157,15 +189,15 @@ Five defect groups were repaired. Regression tests added for each.
 - `hash_file(path) -> str`
 - `hash_bytes(data: bytes) -> str`
 - `run_dir_for(layout, run_id) -> Path` — now validates run_id before path arithmetic
-- `create_run_dir(layout, run_id) -> Path`
-- `write_manifest(layout, manifest, *, run_id=None) -> Path` — now enforces run_id consistency, relative paths, completed-run provenance
+- `create_run_dir(layout, run_id) -> Path` — round 3: project-root containment + alias check
+- `write_manifest(layout, manifest, *, run_id=None) -> Path` — now enforces run_id consistency, relative paths, completed-run provenance including board_path
 - `load_manifest(run_dir) -> Dict`
 - `list_run_ids(layout) -> List[str]`
 
 **Public APIs (`pathminer.storage.bundle`):**
 - `BundleError`, `BUNDLE_MANIFEST_NAME`, `BUNDLE_EXTENSION`
 - `export_bundle(layout, out_path, *, run_ids, include_results, include_reports, tool_version)` — no duplicate paths; all run-dir files collected
-- `verify_bundle(bundle_path) -> Dict` — now validates bundle_manifest shape/version, enclosed JSON, registered schemas
+- `verify_bundle(bundle_path) -> Dict` — now validates bundle_manifest shape/version, enclosed JSON, registered schemas; round 3: full application rules via `_validate_run_manifest`, all app-path fields in project.json, input-hash dependency check, backslash/drive-relative path rejection
 - `import_bundle(bundle_path, target_layout, *, overwrite=False) -> Dict` — single-open, staged atomic writes, immutable manifest guard, symlink containment
 
 **Schemas changed:**
@@ -177,11 +209,11 @@ Five defect groups were repaired. Regression tests added for each.
 
 | Command | Exit code | Result | Runtime |
 |---------|-----------|--------|---------|
-| `python3.12 -m pytest -q tests/test_run_manifest.py tests/test_bundle.py` | 0 | 110 passed, 1 warning in 1.76s | 1.76s |
-| `python3.12 -m pytest` | 0 | 942 passed, 1 warning in 25.04s | 25.04s |
+| `python3.12 -m pytest -q tests/test_run_manifest.py tests/test_bundle.py` | 0 | 121 passed, 1 warning in 1.64s | 1.64s |
+| `python3.12 -m pytest` | 0 | 953 passed, 1 warning in 17.83s | 17.83s |
 | `python3.12 tools/pcb_trace_resistance.py --selftest` | 0 | 118/118 checks passed | — |
 
-**Baseline (pre-change):** 896 tests passed. **Post round 1:** 923 passed (+27 regression tests). **Post round 2:** 942 passed (+19 more regression tests, 0 regressions).
+**Baseline (pre-change):** 896 tests passed. **Post round 1:** 923 passed (+27 regression tests). **Post round 2:** 942 passed (+19 more). **Post round 3:** 953 passed (+11 more, 0 regressions).
 
 **Warning:** `zipfile: UserWarning: Duplicate name: 'project.json'` — raised by Python's zipfile module when the regression test deliberately writes a duplicate entry to validate detection. Expected; not a product warning.
 
@@ -229,4 +261,4 @@ None introduced by this session. The pre-existing excluded tests are not present
 
 ## Recommended Next Action
 
-Coordinator integration review. 4 changed files (runs.py, bundle.py, both test files), 942 clean passing tests, 0 regressions, legacy selftest 118/118.
+Coordinator integration review. 4 changed files (runs.py, bundle.py, both test files), 953 clean passing tests, 0 regressions, legacy selftest 118/118.
