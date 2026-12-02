@@ -111,6 +111,98 @@ def _commonmark_code_spans(text: str):
 
 
 # ---------------------------------------------------------------------------
+# Independent GFM entity/strikethrough resolver (coordinator review round 3,
+# finding 2): `_commonmark_unescape` alone only undoes backslash escapes, so
+# it cannot detect a named/numeric character reference (CommonMark 6.2) or a
+# GFM `~~struck~~` span being interpreted -- neither touches a backslash at
+# all. This is a second, independent reader-side approximation, written
+# without reusing pathminer.report.render's `_md_escape`, that resolves both
+# constructs the way a real GFM reader would, but only ever on RAW
+# (non-backslash-escaped) '&'/'~' characters -- exactly mirroring how a real
+# parser processes backslash escapes before considering any other inline
+# construct, so an escaped ``\&``/``\~`` can never be reinterpreted.
+# ---------------------------------------------------------------------------
+
+_NAMED_ENTITIES = {"lt": "<", "gt": ">", "amp": "&", "quot": '"', "apos": "'"}
+
+
+def _gfm_resolve_entities_and_strikethrough(text: str) -> str:
+    """Resolve CommonMark entity/numeric character references and GFM
+    double-tilde strikethrough, considering only RAW characters (those not
+    already consumed by a backslash escape) as syntax. Returns the plain
+    text a reader would actually see."""
+    tokens = []  # [char, is_raw]
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text) and text[i + 1] in _COMMONMARK_ESCAPABLE:
+            tokens.append([text[i + 1], False])
+            i += 2
+        else:
+            tokens.append([ch, True])
+            i += 1
+
+    # Entity / numeric character references: only a RAW '&' can start one.
+    i = 0
+    while i < len(tokens):
+        ch, raw = tokens[i]
+        if raw and ch == "&":
+            j = i + 1
+            if j < len(tokens) and tokens[j][1] and tokens[j][0] == "#":
+                k = j + 1
+                hexmode = k < len(tokens) and tokens[k][1] and tokens[k][0] in "xX"
+                if hexmode:
+                    k += 1
+                start = k
+                valid = (lambda c: c in "0123456789abcdefABCDEF") if hexmode else str.isdigit
+                while k < len(tokens) and tokens[k][1] and valid(tokens[k][0]):
+                    k += 1
+                if (k > start and k < len(tokens) and tokens[k][1]
+                        and tokens[k][0] == ";"):
+                    digits = "".join(t[0] for t in tokens[start:k])
+                    code = int(digits, 16 if hexmode else 10)
+                    tokens[i:k + 1] = [[chr(code), False]]
+                    i += 1
+                    continue
+            else:
+                k = j
+                while k < len(tokens) and tokens[k][1] and tokens[k][0].isalnum():
+                    k += 1
+                name = "".join(t[0] for t in tokens[j:k]).lower()
+                if (name in _NAMED_ENTITIES and k < len(tokens)
+                        and tokens[k][1] and tokens[k][0] == ";"):
+                    tokens[i:k + 1] = [[_NAMED_ENTITIES[name], False]]
+                    i += 1
+                    continue
+        i += 1
+
+    # GFM strikethrough: a RAW run of exactly two '~' opens/closes a struck
+    # span; the first matching raw "~~...~~" pair has its delimiters
+    # dropped (content kept) -- the common, real-world GFM case.
+    def _find_raw_double_tilde(start):
+        k = start
+        while k < len(tokens):
+            if tokens[k][1] and tokens[k][0] == "~":
+                run_start = k
+                while k < len(tokens) and tokens[k][1] and tokens[k][0] == "~":
+                    k += 1
+                if k - run_start == 2:
+                    return run_start
+            else:
+                k += 1
+        return -1
+
+    open_at = _find_raw_double_tilde(0)
+    if open_at != -1:
+        close_at = _find_raw_double_tilde(open_at + 2)
+        if close_at != -1:
+            del tokens[close_at:close_at + 2]
+            del tokens[open_at:open_at + 2]
+
+    return "".join(t[0] for t in tokens)
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
@@ -146,10 +238,10 @@ def _registry():
 
 def _populated_result(run_id="run|alpha`beta"):
     """A result whose literal-content and provenance fields are deliberately
-    adversarial/populated (coordinator review rounds 1-2): a run ID
+    adversarial/populated (coordinator review rounds 1-3): a run ID
     containing Markdown-special characters, warnings containing literal
-    ``|``/`` ` ``/``**``/``_``/``<``/``>``, and every S7.5 provenance/solver
-    field set."""
+    ``|``/`` ` ``/``**``/``_``/``<``/``>``/``&``/``~``, and every S7.5
+    provenance/solver field set."""
     base = _result(run_id="run-base")
     return dataclasses.replace(
         base,
@@ -157,6 +249,7 @@ def _populated_result(run_id="run|alpha`beta"):
         warnings=(
             "Keep A|B and `literal` **literal** unchanged",
             "_literal_ and <tag>signal</tag>",
+            "Literal &lt; and ~~unchanged~~",
         ),
         effective_inputs=(
             EffectiveInput(
@@ -287,6 +380,27 @@ def test_render_markdown_escapes_but_never_corrupts_literal_content():
     assert "<tag>signal</tag>" not in md
 
 
+def test_render_markdown_protects_ampersand_and_tilde_from_entity_and_strikethrough():
+    """Coordinator review round 3, finding 2: a literal warning containing
+    ``"&lt;"`` or ``"~~unchanged~~"`` is not itself a backslash-escape
+    problem -- `_commonmark_unescape` alone reconstructs it perfectly even
+    when a real GFM reader would show a visible ``<`` (entity reference) and
+    strike through ``"unchanged"`` (GFM strikethrough), since neither
+    construct touches a backslash. Verified with the independent
+    `_gfm_resolve_entities_and_strikethrough`, which resolves exactly those
+    two constructs on RAW (non-escaped) characters only."""
+    result = _populated_result()
+    doc = result_to_document(result)
+    md = render_markdown(doc)
+    line = next(line for line in md.splitlines() if "unchanged" in line and "Literal" in line)
+    resolved = _gfm_resolve_entities_and_strikethrough(line)
+    assert "Literal &lt; and ~~unchanged~~" in resolved
+    # a raw (unescaped) double-tilde run must not survive in the Markdown
+    # source at all -- every '~' is individually escaped, so no two could
+    # ever be adjacent without a backslash between them:
+    assert "~~" not in md
+
+
 def test_render_markdown_table_cell_escapes_pipe_and_newline_without_losing_data():
     result = dataclasses.replace(
         _result(),
@@ -336,6 +450,48 @@ def test_render_markdown_net_name_with_backtick_is_a_well_formed_code_span():
     md = render_markdown(doc)
     spans = _commonmark_code_spans(md)
     assert "NET`A" in spans
+
+
+def test_render_markdown_net_name_with_leading_backtick_is_a_well_formed_code_span():
+    """Coordinator review round 3, finding 1: padding only the side already
+    touching a backtick satisfies no CommonMark stripping rule (which
+    requires a space on *both* ends), so a leading-backtick name ended up
+    with a visible extra leading space in the parsed code-span content."""
+    doc = result_to_document(_result_with_net_name("`NET"))
+    md = render_markdown(doc)
+    spans = _commonmark_code_spans(md)
+    assert "`NET" in spans
+    assert " `NET" not in spans
+
+
+def test_render_markdown_net_name_with_trailing_backtick_is_a_well_formed_code_span():
+    doc = result_to_document(_result_with_net_name("NET`"))
+    md = render_markdown(doc)
+    spans = _commonmark_code_spans(md)
+    assert "NET`" in spans
+    assert "NET` " not in spans
+
+
+def test_render_markdown_net_name_with_multiple_backtick_runs_is_a_well_formed_code_span():
+    """A name with more than one internal backtick run, including runs at
+    both ends, must still round-trip exactly -- the delimiter must exceed
+    every run inside, and both ends must be padded together or not at all."""
+    doc = result_to_document(_result_with_net_name("`A``B`"))
+    md = render_markdown(doc)
+    spans = _commonmark_code_spans(md)
+    assert "`A``B`" in spans
+
+
+def test_render_markdown_net_name_with_surrounding_spaces_is_a_well_formed_code_span():
+    """Coordinator review round 3, finding 1: a name that is not adjacent to
+    a backtick but already begins and ends with a genuine space of its own
+    must keep exactly those spaces -- CommonMark's stripping rule would
+    otherwise eat one from each end of an unpadded span, or an asymmetric
+    pad would leave an extra one."""
+    doc = result_to_document(_result_with_net_name(" NET "))
+    md = render_markdown(doc)
+    spans = _commonmark_code_spans(md)
+    assert " NET " in spans
 
 
 # ---------------------------------------------------------------------------

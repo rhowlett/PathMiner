@@ -25,7 +25,15 @@ escapes do not apply -- round 2 found `_md_escape` wrapped in a plain
 single-backtick span still broke on a net name containing a backtick, and
 still rendered an escaped pipe's backslash literally) -- so a data value is
 never mistaken for the markup surrounding it, and `render_text` never touches
-Markdown syntax at all.
+Markdown syntax at all. Round 3 found two further gaps, both confirmed by
+independent GFM parsing rather than by re-checking this module's own escaped
+output: `_md_code_span` padded only the side already touching a leading or
+trailing backtick, which satisfies no CommonMark stripping rule (that rule
+requires space on *both* ends) and so left a visible extra space in the
+parsed content; and `_md_escape` did not escape ``&`` or ``~``, so a literal
+substring like ``"&lt;"`` was itself parsed as a named character reference
+(rendering as ``<``) and a literal ``"~~...~~"`` was parsed as GFM
+strikethrough. Both are fixed below.
 
 ``render_pdf`` lays `render_text`'s own lines onto Courier-font pages (a
 minimal, dependency-free PDF writer -- the package declares no mandatory
@@ -271,23 +279,32 @@ def _md_escape(value: Any) -> str:
     literal newline (illegal inside a table cell) to a space.
 
     Escapes every CommonMark-escapable character this renderer's own syntax
-    or a conformant parser's *other* constructs could mistake data for:
+    or a conformant GFM parser's *other* constructs could mistake data for:
     backslash, `` ` ``/``*`` (this renderer's own code-span/emphasis/bold
-    delimiters), ``|`` (table-cell separator), ``_`` (emphasis), and ``<``/
-    ``>``/``[``/``]`` (raw HTML and link syntax). Coordinator review round 2,
-    finding 1: round 1 escaped only `` ` ``/``*``/``|``, so a warning like
-    ``"_literal_ and <tag>signal</tag>"`` still rendered as emphasis and raw
-    HTML rather than its literal text."""
+    delimiters), ``|`` (table-cell separator), ``_`` (emphasis), ``<``/``>``/
+    ``[``/``]`` (raw HTML and link syntax), ``&`` (HTML/XML entity and
+    numeric character references -- unescaped, a literal substring like
+    ``"&lt;"`` is itself parsed as a named reference and rendered as ``<``),
+    and ``~`` (GFM strikethrough: an unescaped ``"~~...~~"`` run is parsed as
+    struck-through text). Coordinator review round 2, finding 1, widened this
+    from round 1's `` ` ``/``*``/``|`` to also cover `_`/`<`/`>`/`[`/`]`;
+    round 3, finding 2, widened it again to cover `&`/`~` after independent
+    GFM parsing showed ``"Literal &lt; and ~~unchanged~~"`` still rendered as
+    a literal ``<`` and struck-through text rather than its original
+    characters. All ASCII punctuation this renderer's escaped-character set
+    might ever need is escaped the same way: a backslash immediately before
+    the literal character, which CommonMark recognises wherever ordinary
+    text (not a code span) is being parsed."""
     text = str(value)
     text = text.replace("\\", "\\\\")
-    for ch in ("`", "*", "_", "<", ">", "[", "]", "|"):
+    for ch in ("`", "*", "_", "<", ">", "[", "]", "|", "&", "~"):
         text = text.replace(ch, "\\" + ch)
     return text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
 
 def _md_code_span(value: Any) -> str:
     """Wrap *value* in a CommonMark code span that is safe for *any* content,
-    including backticks and pipes.
+    including backticks, pipes, and leading/trailing spaces or backticks.
 
     Backslash escapes do not apply inside a code span (coordinator review
     round 2, finding 1): round 1's ``` `{_md_escape(name)}` ``` produced
@@ -295,12 +312,25 @@ def _md_code_span(value: Any) -> str:
     escape is never processed there) and, worse, ``` `NET\\` ``A` ``` for a
     name containing a backtick -- the inserted backslash does not stop the
     first backtick in the data from closing the span early. Per CommonMark's
-    own code-span algorithm, this instead chooses a backtick delimiter run
-    one longer than the longest run already inside *value* (so the content's
-    backticks can never be confused with the delimiter) and pads with a
-    single space on a side that would otherwise touch the content's own
-    leading/trailing backtick -- no backslash escaping at all, because the
-    content is carried verbatim."""
+    own code-span algorithm, this chooses a backtick delimiter run one longer
+    than the longest run already inside *value* (so the content's backticks
+    can never be confused with the delimiter).
+
+    Padding (coordinator review round 3, finding 1): CommonMark strips a
+    single leading and trailing space from a code span's content only when
+    the content *both begins and ends* with a space and is not made entirely
+    of spaces -- round 2's code padded only the side touching a leading or
+    trailing backtick, so ``` `NET ``` (leading backtick only) became
+    ``` ` `NET` ```, whose content " `NET" has a leading but no trailing
+    space, so a conformant parser never strips it and shows the extra space.
+    This pads *both* sides with one space together, as a pair, whenever
+    either side needs it (content starts or ends with a backtick, or
+    already starts and ends with a space of its own) -- so the stripping
+    rule is always triggered symmetrically and removes exactly the pair just
+    added, leaving the original content, including any of its own genuine
+    surrounding spaces, intact. Content made entirely of spaces (or empty)
+    is never padded, since the stripping rule explicitly never applies to
+    it, so it is already safe to carry verbatim."""
     text = str(value).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
     longest_run = 0
     current_run = 0
@@ -311,10 +341,13 @@ def _md_code_span(value: Any) -> str:
         else:
             current_run = 0
     delimiter = "`" * (longest_run + 1)
-    if text.startswith("`"):
-        text = " " + text
-    if text.endswith("`"):
-        text = text + " "
+    all_spaces = text == "" or text.strip(" ") == ""
+    needs_padding = not all_spaces and (
+        text.startswith("`") or text.endswith("`")
+        or (text.startswith(" ") and text.endswith(" "))
+    )
+    if needs_padding:
+        text = " " + text + " "
     return f"{delimiter}{text}{delimiter}"
 
 
