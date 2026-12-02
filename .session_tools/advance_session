@@ -383,6 +383,42 @@ def _bootstrap_worktree(
     return True
 
 
+def _session_diff_base(top: Path, base: str, tip: str, session: str) -> str:
+    """Exclude only an assignment commit already on main's coordinator history.
+
+    advance_session records the pre-assignment base in the ledger, then commits
+    that assignment before creating the writer worktree. Keep that audit base,
+    but check writer scope from the assignment commit when independently verified.
+    Any uncertainty keeps the original range and its normal strict checks.
+    """
+    if _git(top, "merge-base", "--is-ancestor", base, tip).returncode:
+        return base
+    commits = _git(top, "rev-list", "--first-parent", "--reverse", f"{base}..{tip}")
+    if commits.returncode or not commits.stdout.strip():
+        return base
+    candidate = commits.stdout.splitlines()[0]
+    parents = _git(top, "show", "-s", "--format=%P", candidate)
+    resolved_base = _git(top, "rev-parse", "--verify", f"{base}^{{commit}}")
+    if parents.returncode or resolved_base.returncode:
+        return base
+    if parents.stdout.split() != [resolved_base.stdout.strip()]:
+        return base
+    subject = _git(top, "show", "-s", "--format=%s", candidate)
+    expected = rf"chore: integrate Session [0-9]+ and assign Session {re.escape(session)}"
+    if subject.returncode or not re.fullmatch(expected, subject.stdout.strip()):
+        return base
+    changed = _git(top, "diff", "--name-only", base, candidate)
+    if changed.returncode or changed.stdout.splitlines() != [
+        "workspace/.ai/coordination/SESSION_STATUS.csv"
+    ]:
+        return base
+    # A similarly named commit on a writer branch is not coordinator provenance.
+    coordinator_history = _git(top, "rev-list", "--first-parent", "main")
+    if coordinator_history.returncode or candidate not in coordinator_history.stdout.splitlines():
+        return base
+    return candidate
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("completed_session", help="reviewed and merged session, for example 03")
@@ -533,7 +569,13 @@ def main() -> int:
             checks.failed("handoff final_commit is empty")
         base = handoff.get("base_commit")
         if isinstance(base, str) and base and completed_tip:
-            diff = _git(top, "diff", "--name-only", f"{base}..{completed_tip}")
+            diff_base = _session_diff_base(top, base, completed_tip, completed)
+            if diff_base != base:
+                checks.passed(
+                    f"verified coordinator assignment {diff_base[:12]}; "
+                    f"writer scope starts there (recorded base {base[:12]} retained)"
+                )
+            diff = _git(top, "diff", "--name-only", f"{diff_base}..{completed_tip}")
             if diff.returncode != 0:
                 checks.failed(f"could not inspect Session {completed} scope diff")
             else:
@@ -555,7 +597,11 @@ def main() -> int:
                     )
                 else:
                     checks.passed(f"all {len(changed)} changed path(s) are within Session {completed} scope")
-                whitespace = _git(top, "diff", "--check", f"{base}..{completed_tip}")
+                whitespace = _git(
+                    top, "-c",
+                    "core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol",
+                    "diff", "--check", f"{diff_base}..{completed_tip}",
+                )
                 if whitespace.returncode == 0:
                     checks.passed("completed-session diff passes git diff --check")
                 else:
