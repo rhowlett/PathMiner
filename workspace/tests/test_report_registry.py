@@ -23,14 +23,20 @@ Covers:
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 
 from pathminer.analysis.model_selection import select_model
 from pathminer.analysis.resistance import RESISTANCE_ANALYSIS_TYPE, resistance_result
 from pathminer.core.network import ResistorNetwork
-from pathminer.models.result import AnalysisResult
-from pathminer.models.scenario import AnalysisProfile, AnalysisScenario
+from pathminer.models.result import AnalysisResult, EffectiveInput, ReasonCode, Verdict
+from pathminer.models.scenario import (
+    AnalysisProfile,
+    AnalysisScenario,
+    EffectiveValue,
+    OverrideLevel,
+)
 from pathminer.models.selection import NetSelection, PairRef, SelectionModel
 from pathminer.report.document import ReportDocumentError, result_to_document
 from pathminer.report.registry import (
@@ -77,8 +83,6 @@ def _other_result(run_id="run-other"):
     scenario = AnalysisScenario(
         analysis_type="thermal", selection=sel, profile=AnalysisProfile()
     )
-    from pathminer.models.result import ReasonCode, Verdict
-
     return AnalysisResult(
         run_id=run_id,
         analysis_type="thermal",
@@ -252,6 +256,64 @@ def test_result_to_document_drops_net_name_redundant_with_map_key():
 
 
 # ---------------------------------------------------------------------------
+# result_to_document: EffectiveValue.value is required and polymorphic --
+# None/False/0 are facts about the run, not absence (coordinator review
+# round 1, finding 1).
+# ---------------------------------------------------------------------------
+
+
+def _effective_value_result(value, run_id="run-effective"):
+    sel = SelectionModel(nets={"NET1": NetSelection("NET1")})
+    scenario = AnalysisScenario(
+        analysis_type=RESISTANCE_ANALYSIS_TYPE, selection=sel, profile=AnalysisProfile()
+    )
+    return AnalysisResult(
+        run_id=run_id,
+        analysis_type=RESISTANCE_ANALYSIS_TYPE,
+        scenario=scenario,
+        verdict=Verdict((ReasonCode.PASS,)),
+        effective_inputs=(
+            EffectiveInput(
+                name="optional_model",
+                effective=EffectiveValue(value, OverrideLevel.PROJECT_DEFAULT),
+            ),
+        ),
+    )
+
+
+def test_result_to_document_preserves_explicit_null_effective_value():
+    doc = result_to_document(_effective_value_result(None))
+    assert doc["effective_inputs"][0]["effective"]["value"] is None
+
+
+def test_result_to_document_preserves_false_effective_value():
+    doc = result_to_document(_effective_value_result(False))
+    assert doc["effective_inputs"][0]["effective"]["value"] is False
+
+
+def test_result_to_document_preserves_zero_effective_value():
+    doc = result_to_document(_effective_value_result(0))
+    value = doc["effective_inputs"][0]["effective"]["value"]
+    assert value == 0
+    assert value is not False  # 0 and False must not be conflated
+
+
+def test_result_to_document_preserves_populated_effective_value():
+    doc = result_to_document(_effective_value_result(5))
+    assert doc["effective_inputs"][0]["effective"]["value"] == 5
+
+
+def test_null_effective_value_survives_the_registered_report_path():
+    """The same guarantee through ReportRegistry.render, not just
+    result_to_document directly."""
+    reg = _registry()
+    out = reg.render(RESISTANCE_ANALYSIS_TYPE, _effective_value_result(None),
+                     formats=("json",))
+    doc = json.loads(out["json"])
+    assert doc["effective_inputs"][0]["effective"]["value"] is None
+
+
+# ---------------------------------------------------------------------------
 # Resistance report type (ARCH-008 Done-when: first registered implementation)
 # ---------------------------------------------------------------------------
 
@@ -393,3 +455,101 @@ def test_template_applies_to_any_run_independently():
     assert "## Detail" not in out_a["json"]
     assert '"run_id": "run-a"' in out_a["json"]
     assert '"run_id": "run-b"' in out_b["json"]
+
+
+# ---------------------------------------------------------------------------
+# Registration / template / renderer mutation boundaries (coordinator review
+# round 1, finding 4): a `dataclass(frozen=True)` only blocks rebinding the
+# attribute, not mutating the mutable dict it still points at.
+# ---------------------------------------------------------------------------
+
+
+def test_report_type_renderers_cannot_be_deleted_through():
+    reg = _registry()
+    rt = reg.get(RESISTANCE_ANALYSIS_TYPE)
+    with pytest.raises(TypeError):
+        del rt.renderers["json"]
+    assert "json" in rt.renderers
+    assert reg.get(RESISTANCE_ANALYSIS_TYPE).renderers["json"] is rt.renderers["json"]
+
+
+def test_report_type_renderers_cannot_be_assigned_through():
+    reg = _registry()
+    rt = reg.get(RESISTANCE_ANALYSIS_TYPE)
+    with pytest.raises(TypeError):
+        rt.renderers["html"] = lambda d, o: ""
+    assert "html" not in rt.renderers
+
+
+def test_report_type_options_schema_cannot_be_edited_to_bypass_validation():
+    reg = _registry()
+    rt = reg.get(RESISTANCE_ANALYSIS_TYPE)
+    with pytest.raises(TypeError):
+        rt.options_schema["properties"]["title"]["type"] = "integer"
+    # the original constraint (string-or-null) is still enforced afterward:
+    with pytest.raises(ReportOptionsError):
+        rt.resolve_options({"title": 123})
+
+
+def test_report_type_does_not_alias_the_caller_s_renderers_dict():
+    renderers = {"json": lambda d, o: "{}"}
+    rt = ReportType(
+        report_id="x",
+        options_schema={"type": "object"},
+        runner=lambda r, o: {},
+        renderers=renderers,
+    )
+    renderers["text"] = lambda d, o: ""
+    assert "text" not in rt.renderers
+
+
+def test_template_options_cannot_be_mutated_through():
+    reg = _registry()
+    templates = TemplateStore(reg)
+    template = templates.save("brief", RESISTANCE_ANALYSIS_TYPE, {"sections": {"summary": True}})
+    with pytest.raises(TypeError):
+        template.options["sections"]["summary"] = "invalid"
+    assert templates.get("brief").options["sections"]["summary"] is True
+
+
+def test_template_save_does_not_alias_the_caller_s_options_dict():
+    reg = _registry()
+    templates = TemplateStore(reg)
+    options = {"sections": {"detail": False}}
+    template = templates.save("brief", RESISTANCE_ANALYSIS_TYPE, options)
+    options["sections"]["detail"] = True  # mutate the caller's own dict afterward
+    assert template.options["sections"]["detail"] is False
+    assert templates.get("brief").options["sections"]["detail"] is False
+
+
+def test_render_output_does_not_depend_on_requested_format_order():
+    """A renderer that mutates its own document/options argument must never
+    affect another renderer's view of the same render() call."""
+    reg = ReportRegistry()
+
+    def runner(result, options):
+        return {"metrics": {"R": 1}}
+
+    def mutate_and_render_text(document, options):
+        document["metrics"]["R"] = 999
+        options["sections"] = {"mutated": True}
+        return f"R={document['metrics']['R']}"
+
+    reg.register(
+        "custom",
+        options_schema={"type": "object", "additionalProperties": False},
+        runner=runner,
+        renderers={
+            "json": lambda d, o: json.dumps(d, sort_keys=True),
+            "text": mutate_and_render_text,
+        },
+    )
+
+    out_forward = reg.render("custom", object(), formats=("json", "text"))
+    out_reverse = reg.render("custom", object(), formats=("text", "json"))
+
+    canonical = json.dumps({"metrics": {"R": 1}}, sort_keys=True)
+    assert out_forward["json"] == canonical
+    assert out_reverse["json"] == canonical
+    assert out_forward["text"] == "R=999"
+    assert out_reverse["text"] == "R=999"

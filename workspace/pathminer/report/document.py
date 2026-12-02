@@ -55,8 +55,9 @@ def _jsonable(value: Any) -> Any:
 
     Special cases, each justified by the contracts' own documented semantics:
 
-    - A dataclass field holding ``None`` is *omitted*, not written as JSON
-      ``null``. Every contract module in this project documents ``None`` as
+    - A dataclass field whose *default* is ``None`` and whose current value is
+      ``None`` is *omitted*, not written as JSON ``null``. Every contract
+      module in this project documents an optional field's ``None`` default as
       "not set at this level" / "absent means inherit the default"
       (`AnalysisProfile`, `NetSelection.pairs`, ...) -- the schema-correct
       representation of "absent" is an absent key, and the nested
@@ -66,6 +67,13 @@ def _jsonable(value: Any) -> Any:
       (e.g. ``voltage_margin_pct``) declare ``["number", "null"]`` and are
       never in the schema's ``required`` list either way, so omitting them
       when unset validates identically to writing an explicit ``null``.
+    - A dataclass field with *no* default (a required field, e.g.
+      `EffectiveValue.value`, which is genuinely polymorphic and may itself be
+      ``None``) is **never** omitted: a value of ``None`` there is written as
+      JSON ``null`` -- coordinator review round 1, finding 1. The distinction
+      is field.default (declared "absent means inherit"), not the runtime
+      value: a required field holding ``None`` is a fact about the run, not an
+      absence.
     - `NetSelection.net_name` is dropped (see `_REDUNDANT_FIELDS`).
     - `OverrideLevel` is an ``IntEnum`` (S7.4 precedence order), but the
       "result" schema's ``effective_inputs[].effective.source`` enum is the
@@ -89,7 +97,9 @@ def _jsonable(value: Any) -> Any:
             if f.name in drop:
                 continue
             raw = getattr(value, f.name)
-            if raw is None:
+            if raw is None and f.default is None:
+                # Optional field whose own default is None: absent means
+                # "not set at this level", so the key is omitted entirely.
                 continue
             doc[f.name] = _jsonable(raw)
         return doc

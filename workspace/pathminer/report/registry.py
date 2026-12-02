@@ -32,8 +32,8 @@ no KiCad, no file I/O.
 
 from __future__ import annotations
 
-import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Callable, Dict, Mapping, Tuple
 
 from pathminer.storage.schema import validate
@@ -65,6 +65,55 @@ class ReportOptionsError(ValueError):
         )
 
 
+class _FrozenList(list):
+    """A ``list`` subclass that rejects every mutating call.
+
+    ``pathminer.storage.schema.validate`` tests a JSON-Schema array keyword
+    (``"type": [...]``, ``"enum": [...]``, ``"required": [...]``) with
+    ``isinstance(x, list)`` -- a plain ``tuple`` would silently fail that
+    check and corrupt validation, so a read-only *list* must still pass it.
+    Subclassing ``list`` satisfies `isinstance` for free; only the mutating
+    methods are overridden to raise.
+    """
+
+    def _frozen(self, *_a, **_k):
+        raise TypeError("this report-registry list is read-only")
+
+    __setitem__ = __delitem__ = append = extend = insert = remove = pop = \
+        clear = sort = reverse = __iadd__ = __imul__ = _frozen
+
+
+def _deep_freeze(value: Any) -> Any:
+    """Recursively wrap *value*'s own mappings/sequences in read-only
+    containers (`MappingProxyType` / `_FrozenList`), so a public attribute
+    chain (``registry.get(id).renderers["json"]``, a registered type's
+    ``options_schema``, or a saved template's ``options["sections"]``) cannot
+    mutate state a validated registration or a saved template already checked
+    (coordinator review round 1, finding 4: `dataclass(frozen=True)` only
+    blocks rebinding the *attribute*, not mutating the mutable dict/list it
+    still pointed at). Every level is a *new* container, so the caller's own
+    input is never aliased either. See `_thaw` for the inverse (a plain,
+    mutable working copy)."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _deep_freeze(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return _FrozenList(_deep_freeze(item) for item in value)
+    return value
+
+
+def _thaw(value: Any) -> Any:
+    """The inverse of `_deep_freeze`: a fresh, ordinary, mutable ``dict``/
+    ``list`` copy of *value*, regardless of whether it is currently frozen.
+    ``copy.deepcopy`` cannot be used for this -- `MappingProxyType` cannot be
+    pickled/deep-copied -- so this is the one place a schema default or a
+    report document is copied for a caller to work with."""
+    if isinstance(value, Mapping):
+        return {key: _thaw(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw(item) for item in value]
+    return value
+
+
 def _collect_schema_defaults(schema: Mapping[str, Any]) -> Dict[str, Any]:
     """Defaults declared by *schema*'s own ``"default"`` keyword, one level of
     nested objects deep (the only nesting ``report_options.schema.json`` uses).
@@ -82,7 +131,7 @@ def _collect_schema_defaults(schema: Mapping[str, Any]) -> Dict[str, Any]:
         if not isinstance(spec, Mapping):
             continue
         if "default" in spec:
-            defaults[key] = copy.deepcopy(spec["default"])
+            defaults[key] = _thaw(spec["default"])
         elif spec.get("type") == "object":
             nested = _collect_schema_defaults(spec)
             if nested:
@@ -106,7 +155,14 @@ class ReportType:
     """One registered report type (ARCH-008): an ID, an options schema, a
     runner, and a set of named renderers. Immutable once constructed --
     `ReportRegistry.register` stores it as given; changing a report type means
-    registering a new one, never mutating this record in place."""
+    registering a new one, never mutating this record in place. ``renderers``
+    and ``options_schema`` are deep-frozen (`_deep_freeze`) on construction,
+    not merely deep-copied: `dataclass(frozen=True)` only blocks rebinding the
+    *attribute*, so a plain copy would still let
+    ``registry.get(id).renderers["json"]`` be deleted, or a nested
+    ``options_schema["properties"][...]`` value be edited, bypassing the
+    mandatory-JSON-renderer invariant and validated registration respectively
+    (coordinator review round 1, finding 4)."""
 
     report_id: str
     options_schema: Mapping[str, Any]
@@ -138,8 +194,8 @@ class ReportType:
                 raise ReportRegistryError("renderer format names must be non-empty strings")
             if not callable(renderer):
                 raise ReportRegistryError(f"renderer {name!r} must be callable")
-        object.__setattr__(self, "options_schema", copy.deepcopy(dict(self.options_schema)))
-        object.__setattr__(self, "renderers", dict(self.renderers))
+        object.__setattr__(self, "options_schema", _deep_freeze(self.options_schema))
+        object.__setattr__(self, "renderers", MappingProxyType(dict(self.renderers)))
 
     def resolve_options(self, options: Mapping[str, Any] = None) -> Dict[str, Any]:
         """Merge *options* onto this type's schema defaults and validate the
@@ -233,7 +289,15 @@ class ReportRegistry:
                 f"report {report_id!r} has no renderer for format(s) "
                 f"{sorted(unknown)}; known formats: {report_type.formats()}"
             )
+        # Each renderer gets its own fresh, plain-mutable copy of *document*
+        # and *resolved_options* (via `_thaw`, not `copy.deepcopy` --
+        # *resolved_options* may embed a saved template's frozen
+        # `MappingProxyType`/`_FrozenList` pieces, which `copy.deepcopy`
+        # cannot handle): a renderer that mutates its argument must never
+        # affect another renderer's view of the same render() call, nor
+        # depend on the order *formats* were requested in (coordinator
+        # review round 1, finding 4).
         return {
-            fmt: report_type.renderers[fmt](document, resolved_options)
+            fmt: report_type.renderers[fmt](_thaw(document), _thaw(resolved_options))
             for fmt in formats
         }

@@ -11,6 +11,7 @@ silently drift from the others.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 
@@ -19,12 +20,19 @@ import pytest
 from pathminer.analysis.model_selection import select_model
 from pathminer.analysis.resistance import RESISTANCE_ANALYSIS_TYPE, resistance_result
 from pathminer.core.network import ResistorNetwork
-from pathminer.models.scenario import AnalysisProfile, AnalysisScenario
+from pathminer.models.result import EffectiveInput, SolverReport
+from pathminer.models.scenario import (
+    AnalysisProfile,
+    AnalysisScenario,
+    EffectiveValue,
+    OverrideLevel,
+)
 from pathminer.models.selection import NetSelection, PairRef, SelectionModel
 from pathminer.report.document import result_to_document
 from pathminer.report.registry import ReportRegistry
 from pathminer.report.render import (
     DEFAULT_RENDERERS,
+    _md_escape,
     render_json,
     render_markdown,
     render_pdf,
@@ -64,6 +72,33 @@ def _registry():
     reg = ReportRegistry()
     register_resistance_report(reg)
     return reg
+
+
+def _populated_result(run_id="run|alpha`beta"):
+    """A result whose literal-content and provenance fields are deliberately
+    adversarial/populated (coordinator review round 1, findings 2 and 3): a
+    run ID containing Markdown-special characters, a warning containing
+    literal ``|``/`` ` ``/``**``, and every S7.5 provenance/solver field set."""
+    base = _result(run_id="run-base")
+    return dataclasses.replace(
+        base,
+        run_id=run_id,
+        warnings=("Keep A|B and `literal` **literal** unchanged",),
+        effective_inputs=(
+            EffectiveInput(
+                name="current_a",
+                effective=EffectiveValue(5, OverrideLevel.RUN_OVERRIDE),
+            ),
+        ),
+        input_hash="board-hash-123",
+        tool_version="1.2.3",
+        voltage_margin_pct=12,
+        delivered_pct=99,
+        solver=SolverReport(
+            backend="dense", node_count=4, edge_count=3, converged=True,
+            runtime_s=1.23, estimate_accuracy=0.001,
+        ),
+    )
 
 
 def _extract_pdf_strings(pdf_bytes: bytes):
@@ -133,6 +168,94 @@ def test_render_markdown_default_sections_all_present():
 
 
 # ---------------------------------------------------------------------------
+# Literal-content preservation (coordinator review round 1, finding 2): a
+# data value (run ID, warning) must survive rendering exactly, never be
+# corrupted by whatever syntax the format itself relies on.
+# ---------------------------------------------------------------------------
+
+
+def test_render_text_preserves_literal_run_id_and_warning_verbatim():
+    """Plain text introduces no Markdown syntax, so nothing is ever stripped
+    from a data value -- a run ID or warning containing '|', '`', or '**'
+    must appear completely unchanged."""
+    result = _populated_result()
+    doc = result_to_document(result)
+    text = render_text(doc)
+    assert result.run_id in text
+    assert "Keep A|B and `literal` **literal** unchanged" in text
+
+
+def test_render_markdown_escapes_but_never_corrupts_literal_content():
+    """Markdown decorates its own syntax, so a data value containing that
+    same syntax is escaped (recoverable), never deleted."""
+    result = _populated_result()
+    doc = result_to_document(result)
+    md = render_markdown(doc)
+    assert _md_escape(result.run_id) in md
+    for warning in result.warnings:
+        assert _md_escape(warning) in md
+    # the un-escaped literal must not appear broken into pieces by a
+    # destructive strip of '|'/'`'/'**':
+    assert "Keep A B and literal literal unchanged" not in md
+
+
+def test_render_markdown_table_cell_escapes_pipe_and_newline_without_losing_data():
+    result = dataclasses.replace(
+        _result(),
+        effective_inputs=(
+            EffectiveInput(
+                name="note",
+                effective=EffectiveValue("a|b\nc", OverrideLevel.RUN_OVERRIDE),
+            ),
+        ),
+    )
+    doc = result_to_document(result)
+    md = render_markdown(doc)
+    row = next(line for line in md.splitlines() if line.startswith("| note"))
+    # 5 columns -> 6 *structural* separators; the embedded '|' is escaped
+    # ('\|'), not a 7th, so it is not corrupted by the escaping scheme either.
+    assert len(re.findall(r"(?<!\\)\|", row)) == 6
+    assert "a\\|b" in row
+    assert "\n" not in row
+    text = render_text(doc)
+    assert "a|b\nc" in text  # plain text keeps the embedded newline and pipe
+
+
+# ---------------------------------------------------------------------------
+# Populated provenance/result metadata rendered in every human-readable
+# format (coordinator review round 1, finding 3): these were already present
+# in the canonical document but silently absent from text/Markdown/PDF.
+# ---------------------------------------------------------------------------
+
+
+def test_render_text_and_markdown_show_populated_provenance_and_solver_metadata():
+    result = _populated_result()
+    doc = result_to_document(result)
+    for content in (render_text(doc), render_markdown(doc)):
+        assert "board-hash-123" in content
+        assert "1.2.3" in content
+        assert "Voltage margin: 12%" in content
+        assert "Delivered: 99%" in content
+        assert "runtime_s=1.23" in content
+        assert "estimate_accuracy=0.001" in content
+        assert "current_a" in content
+        assert "RUN_OVERRIDE" in content
+
+
+def test_render_respects_section_options_for_effective_inputs_and_solver():
+    """These additions live under 'detail' like the breakdown they sit beside
+    -- hiding 'detail' hides them too, consistently."""
+    result = _populated_result()
+    doc = result_to_document(result)
+    hidden = render_text(doc, {"sections": {"detail": False}})
+    assert "RUN_OVERRIDE" not in hidden
+    assert "runtime_s=1.23" not in hidden
+    # identity/provenance facts are not a togglable section (pre-existing
+    # behaviour for Run/Analysis type/Verdict/Confidence):
+    assert "board-hash-123" in hidden
+
+
+# ---------------------------------------------------------------------------
 # render_pdf
 # ---------------------------------------------------------------------------
 
@@ -170,6 +293,30 @@ def test_render_pdf_contains_the_run_id_and_verdict():
     strings = " ".join(_extract_pdf_strings(pdf_bytes))
     assert "run-1" in strings
     assert "PASS" in strings
+
+
+def test_render_pdf_represents_ohm_unit_faithfully_not_as_question_mark():
+    """Coordinator review round 1, finding 2: the Courier base-14 font cannot
+    draw 'Ω' (it isn't in Latin-1), so the old code silently replaced it with
+    '?'. It must now get its documented spelling, 'Ohm'."""
+    result = _result()
+    assert result.units["R[A>B]"] == "Ω"
+    doc = result_to_document(result)
+    pdf_bytes = render_pdf(doc)
+    strings = " ".join(_extract_pdf_strings(pdf_bytes))
+    assert "Ohm" in strings
+    assert "?" not in strings
+
+
+def test_render_pdf_contains_populated_provenance_and_metric_value():
+    result = _populated_result()
+    doc = result_to_document(result)
+    pdf_bytes = render_pdf(doc)
+    strings = " ".join(_extract_pdf_strings(pdf_bytes))
+    assert "board-hash-123" in strings
+    assert "RUN_OVERRIDE" in strings
+    metric_key = next(iter(result.metrics))
+    assert f"{result.metrics[metric_key]:.6g}" in strings
 
 
 def test_render_pdf_paginates_long_reports():
@@ -215,6 +362,12 @@ def test_all_formats_agree_on_run_id_and_verdict_and_metric():
     pdf_strings = " ".join(_extract_pdf_strings(rendered["pdf"]))
     assert result.run_id in pdf_strings
     assert "PASS" in pdf_strings
+    assert expected_value in pdf_strings
+    # the metric's unit ('Ω') is not representable in the PDF's Courier
+    # base-14 font; it must appear with its documented spelling, not be
+    # silently dropped (coordinator review round 1, finding 2).
+    assert result.units[metric_key] == "Ω"
+    assert "Ohm" in pdf_strings
 
 
 def test_rendering_twice_is_byte_identical_for_every_format():

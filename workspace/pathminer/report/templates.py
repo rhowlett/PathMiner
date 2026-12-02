@@ -25,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Tuple
 
-from .registry import ReportRegistry
+from .registry import ReportRegistry, _deep_freeze
 
 __all__ = ["TemplateError", "ReportTemplate", "TemplateStore"]
 
@@ -42,6 +42,12 @@ class ReportTemplate:
     at save time -- see `TemplateStore.save` -- so applying a template never
     re-validates or silently changes behaviour based on a report type's
     current schema defaults drifting after the template was saved.
+
+    ``options`` is deep-frozen on construction (coordinator review round 1,
+    finding 4): a saved template is a snapshot, so a caller mutating
+    ``template.options["sections"]`` (or the dict it originally passed to
+    `TemplateStore.save`) after the fact must never retroactively change what
+    was validated and saved.
     """
 
     name: str
@@ -57,7 +63,7 @@ class ReportTemplate:
             raise TemplateError(
                 f"template options must be a mapping, not {type(self.options).__name__}"
             )
-        object.__setattr__(self, "options", dict(self.options))
+        object.__setattr__(self, "options", _deep_freeze(self.options))
 
 
 class TemplateStore:

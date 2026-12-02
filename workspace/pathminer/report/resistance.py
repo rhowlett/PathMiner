@@ -51,7 +51,7 @@ REPORT_OPTIONS_SCHEMA_PATH = (
 
 def load_report_options_schema() -> Mapping[str, Any]:
     """Load ``schema/report_options.schema.json`` fresh from disk (not cached
-    here -- `ReportType` deep-copies it once at registration)."""
+    here -- `ReportType` deep-freezes it once at registration)."""
     with open(REPORT_OPTIONS_SCHEMA_PATH, "r", encoding="utf-8") as fh:
         return json.load(fh)
 

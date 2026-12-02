@@ -1,4 +1,4 @@
-# v0.1
+# v0.2
 """pathminer.report.render — canonical renderers (ARCH-008, AUTO-003).
 
 Every renderer here takes the *same* canonical document
@@ -9,12 +9,27 @@ necessarily agree field-for-field (AUTO-003 Done-when).
 
 ``render_json`` is the canonical machine output (AUTO-003) and ignores
 *options* (a display preference never changes the canonical document).
-``render_text`` and ``render_pdf`` are both derived from ``render_markdown``'s
-line list, so the three human-readable formats share one content generator
-and cannot drift apart from each other. ``render_pdf`` is a minimal,
-dependency-free PDF writer (the package declares no mandatory runtime
-dependencies -- ADR-003): it lays the same lines ``render_text`` produces onto
-Courier-font pages, with no Qt/wx and no third-party PDF library.
+``render_markdown`` and ``render_text`` are built from the same small set of
+data-extraction helpers below (``_facts``, ``_assumptions_bullets``,
+``_summary_rows``, ``_breakdown_table``, ``_effective_inputs_table``,
+``_solver_line``, ...); each helper reads *document* fields only -- never a
+re-derivation -- so the two formats cannot disagree on *what* is reported,
+only on how it is decorated. Coordinator review round 1 found that an earlier
+version of this module decorated first and stripped markup from the *same*
+rendered text to get the plain-text form, which silently corrupted any data
+value that happened to contain ``|``, `` ` ``, or ``**`` (a run ID, a warning
+string, a table cell). Decoration is now applied only in ``render_markdown``,
+only to *this module's own* literal syntax, via `_md_escape`, which escapes
+just the characters Markdown gives special meaning to -- so a data value is
+never mistaken for the markup surrounding it, and `render_text` never touches
+Markdown syntax at all.
+
+``render_pdf`` lays `render_text`'s own lines onto Courier-font pages (a
+minimal, dependency-free PDF writer -- the package declares no mandatory
+runtime dependencies, ADR-003). The Courier base-14 font only supports
+Latin-1/WinAnsi code points, so `_pdf_textify` gives known engineering symbols
+outside that range an explicit, documented spelling (``"Ω"`` -> ``"Ohm"``)
+instead of silently collapsing them to ``"?"``.
 
 Layer contract (ARCH-002): standard library only. No Qt, no wx, no KiCad, no
 file I/O (callers decide whether/where to write the returned bytes/str).
@@ -23,9 +38,9 @@ file I/O (callers decide whether/where to write the returned bytes/str).
 from __future__ import annotations
 
 import json
-import re
 import textwrap
-from typing import Any, List, Mapping, Sequence
+import unicodedata
+from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 __all__ = [
     "render_json",
@@ -51,10 +66,181 @@ def _sections(options: Mapping[str, Any]) -> Mapping[str, bool]:
     return sections
 
 
+def _title(document: Mapping[str, Any], options: Mapping[str, Any]) -> str:
+    return options.get("title") or (
+        f"PathMiner {document.get('analysis_type', 'analysis')} report"
+    )
+
+
 def _fmt(value: Any) -> str:
     if isinstance(value, float):
         return f"{value:.6g}"
     return str(value)
+
+
+def _fmt_any(value: Any) -> str:
+    """Render *value* preserving a meaningful ``None``/``False``/``0`` rather
+    than treating any of them as "nothing to show" (coordinator review round
+    1, finding 3)."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return _fmt(value)
+    return str(value)
+
+
+# ---------------------------------------------------------------------------
+# Data extraction -- shared by render_markdown and render_text. Neither format
+# re-derives these from the document independently, so they cannot disagree
+# on *content*, only on decoration.
+# ---------------------------------------------------------------------------
+
+
+def _facts(document: Mapping[str, Any]) -> List[Tuple[str, str]]:
+    """Identity/provenance facts shown regardless of section options (this
+    mirrors the pre-existing, always-shown Run/Analysis type/Verdict/
+    Confidence block): the run's identity, verdict, and -- when the analysis
+    layer recorded them -- its input/tool/schema hashes and versions
+    (coordinator review round 1, finding 3: these were populated in the
+    canonical document but silently absent from every human-readable
+    format)."""
+    verdict = document.get("verdict") or {}
+    reasons = verdict.get("reasons") or []
+    facts = [
+        ("Run", str(document.get("run_id", ""))),
+        ("Analysis type", str(document.get("analysis_type", ""))),
+        ("Verdict", ", ".join(reasons) or "(none)"),
+        ("Confidence", str(document.get("confidence", ""))),
+    ]
+    for label, key in (
+        ("Input hash", "input_hash"),
+        ("Tool version", "tool_version"),
+        ("Tool hash", "tool_hash"),
+        ("Schema version", "schema_version"),
+        ("Schema hash", "schema_hash"),
+    ):
+        value = document.get(key)
+        if value is not None:
+            facts.append((label, str(value)))
+    return facts
+
+
+def _assumptions_bullets(document: Mapping[str, Any]) -> List[Tuple[str, str]]:
+    bullets: List[Tuple[str, str]] = []
+    for item in document.get("assumptions") or []:
+        bullets.append(("", str(item)))
+    for item in document.get("limitations") or []:
+        bullets.append(("Limitation: ", str(item)))
+    for item in document.get("warnings") or []:
+        bullets.append(("Warning: ", str(item)))
+    return bullets
+
+
+def _net_names(document: Mapping[str, Any]) -> List[str]:
+    scenario = document.get("scenario") or {}
+    selection = scenario.get("selection") or {}
+    nets = selection.get("nets") or {}
+    return sorted(nets)
+
+
+def _summary_rows(document: Mapping[str, Any]) -> List[Tuple[str, str, str]]:
+    metrics = document.get("metrics") or {}
+    units = document.get("units") or {}
+    margins = document.get("margins") or {}
+    rows: List[Tuple[str, str, str]] = []
+    for key in sorted(metrics):
+        rows.append((key, _fmt(metrics[key]), units.get(key, "")))
+    for key in sorted(margins):
+        rows.append((key, _fmt(margins[key]), units.get(key, "")))
+    return rows
+
+
+def _ohms_lines(document: Mapping[str, Any]) -> List[str]:
+    rep_ohms = document.get("representative_ohms")
+    net_ohms = document.get("network_equivalent_ohms")
+    if rep_ohms is not None and net_ohms is not None:
+        return [f"Representative {_fmt(rep_ohms)} Ohm, "
+                f"network-equivalent {_fmt(net_ohms)} Ohm."]
+    if rep_ohms is not None:
+        return [f"Representative {_fmt(rep_ohms)} Ohm."]
+    if net_ohms is not None:
+        return [f"Network-equivalent {_fmt(net_ohms)} Ohm."]
+    return []
+
+
+def _summary_percentages(document: Mapping[str, Any]) -> List[str]:
+    """Voltage margin / delivered percentage (coordinator review round 1,
+    finding 3). ``is not None`` -- never truthiness -- so a meaningful ``0``
+    is still reported."""
+    lines = []
+    voltage_margin_pct = document.get("voltage_margin_pct")
+    if voltage_margin_pct is not None:
+        lines.append(f"Voltage margin: {_fmt(voltage_margin_pct)}%")
+    delivered_pct = document.get("delivered_pct")
+    if delivered_pct is not None:
+        lines.append(f"Delivered: {_fmt(delivered_pct)}%")
+    return lines
+
+
+def _breakdown_table(document: Mapping[str, Any]) -> Optional[Tuple[List[str], List[List[str]]]]:
+    breakdown = document.get("breakdown") or []
+    if not breakdown:
+        return None
+    columns = sorted({key for row in breakdown for key in row})
+    rows = [
+        [_fmt_any(row[col]) if col in row else "" for col in columns]
+        for row in breakdown
+    ]
+    return columns, rows
+
+
+def _effective_inputs_table(document: Mapping[str, Any]) -> Optional[Tuple[List[str], List[List[str]]]]:
+    """Which override level supplied each effective input (coordinator review
+    round 1, finding 3: populated in the canonical document, silently absent
+    from every human-readable format)."""
+    entries = document.get("effective_inputs") or []
+    if not entries:
+        return None
+    columns = ["name", "net", "pair", "value", "source"]
+    rows = []
+    for entry in entries:
+        effective = entry.get("effective") or {}
+        pair = entry.get("pair")
+        rows.append([
+            str(entry.get("name", "")),
+            str(entry.get("net", "")),
+            "" if pair is None else str(pair),
+            _fmt_any(effective.get("value")),
+            str(effective.get("source", "")),
+        ])
+    return columns, rows
+
+
+def _solver_line(document: Mapping[str, Any]) -> Optional[str]:
+    """Solver backend/size/convergence/runtime/accuracy (coordinator review
+    round 1, finding 3: ``runtime_s`` and ``estimate_accuracy`` were recorded
+    but never rendered). Only fields the analysis layer actually set are
+    shown -- an absent field is omitted, not printed as ``None``."""
+    solver = document.get("solver")
+    if not solver:
+        return None
+    parts = []
+    for label, key in (
+        ("backend", "backend"),
+        ("nodes", "node_count"),
+        ("edges", "edge_count"),
+        ("converged", "converged"),
+        ("runtime_s", "runtime_s"),
+        ("estimate_accuracy", "estimate_accuracy"),
+    ):
+        value = solver.get(key)
+        if value is not None:
+            parts.append(f"{label}={_fmt_any(value)}")
+    if not parts:
+        return None
+    return "Solver: " + ", ".join(parts) + "."
 
 
 def render_json(document: Mapping[str, Any], options: Mapping[str, Any] = None) -> str:
@@ -65,124 +251,180 @@ def render_json(document: Mapping[str, Any], options: Mapping[str, Any] = None) 
     return json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
-def _markdown_lines(document: Mapping[str, Any], options: Mapping[str, Any] = None) -> List[str]:
-    options = options or {}
-    sections = _sections(options)
-    title = options.get("title") or (
-        f"PathMiner {document.get('analysis_type', 'analysis')} report"
-    )
-    verdict = document.get("verdict") or {}
-    reasons = verdict.get("reasons") or []
+# ---------------------------------------------------------------------------
+# Markdown -- the only format that adds decoration, and only to its own
+# literal syntax (headings, labels, table/list punctuation). `_md_escape`
+# protects that syntax from data that happens to contain it.
+# ---------------------------------------------------------------------------
 
-    lines: List[str] = []
-    lines.append(f"# {title}")
-    lines.append("")
-    lines.append(f"**Run** `{document.get('run_id', '')}`  ")
-    lines.append(f"**Analysis type** `{document.get('analysis_type', '')}`  ")
-    lines.append(f"**Verdict** {', '.join(reasons) or '(none)'}  ")
-    lines.append(f"**Confidence** {document.get('confidence', '')}")
-    lines.append("")
 
-    if sections.get("assumptions", True):
-        assumptions = document.get("assumptions") or []
-        limitations = document.get("limitations") or []
-        warnings = document.get("warnings") or []
-        if assumptions or limitations or warnings:
-            lines.append("## Assumptions")
-            lines.append("")
-            for item in assumptions:
-                lines.append(f"- {item}")
-            for item in limitations:
-                lines.append(f"- _Limitation:_ {item}")
-            for item in warnings:
-                lines.append(f"- **Warning** {item}")
-            lines.append("")
+def _md_escape(value: Any) -> str:
+    """Escape the Markdown characters this renderer relies on for structure
+    (table-cell separators, code-span/emphasis delimiters) and flatten a
+    literal newline (illegal inside a table cell) to a space. Applied to
+    every *data* value this renderer places next to its own Markdown syntax
+    -- never to the renderer's own literal headings/labels -- so a run ID
+    containing ``|`` or a warning containing `` ` `` or ``**`` cannot corrupt
+    the document's structure (coordinator review round 1, finding 2)."""
+    text = str(value)
+    text = text.replace("\\", "\\\\")
+    for ch in ("`", "*", "|"):
+        text = text.replace(ch, "\\" + ch)
+    return text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
-    if sections.get("selection", True):
-        scenario = document.get("scenario") or {}
-        selection = scenario.get("selection") or {}
-        nets = selection.get("nets") or {}
-        if nets:
-            lines.append("## Net selection")
-            lines.append("")
-            lines.append(f"Reporting on {len(nets)} net(s): "
-                         + ", ".join(f"`{name}`" for name in sorted(nets)))
-            lines.append("")
 
-    if sections.get("summary", True):
-        metrics = document.get("metrics") or {}
-        units = document.get("units") or {}
-        margins = document.get("margins") or {}
-        if metrics or margins:
-            lines.append("## Summary")
-            lines.append("")
-            lines.append("| Metric | Value | Unit |")
-            lines.append("|---|---|---|")
-            for key in sorted(metrics):
-                lines.append(f"| {key} | {_fmt(metrics[key])} | {units.get(key, '')} |")
-            for key in sorted(margins):
-                lines.append(f"| {key} | {_fmt(margins[key])} | {units.get(key, '')} |")
-            lines.append("")
-        rep_ohms = document.get("representative_ohms")
-        net_ohms = document.get("network_equivalent_ohms")
-        if rep_ohms is not None and net_ohms is not None:
-            lines.append(f"Representative {_fmt(rep_ohms)} Ohm, "
-                         f"network-equivalent {_fmt(net_ohms)} Ohm.")
-            lines.append("")
-        elif rep_ohms is not None:
-            lines.append(f"Representative {_fmt(rep_ohms)} Ohm.")
-            lines.append("")
-        elif net_ohms is not None:
-            lines.append(f"Network-equivalent {_fmt(net_ohms)} Ohm.")
-            lines.append("")
-
-    if sections.get("detail", True):
-        breakdown = document.get("breakdown") or []
-        if breakdown:
-            lines.append("## Detail")
-            lines.append("")
-            columns = sorted({key for row in breakdown for key in row})
-            lines.append("| " + " | ".join(columns) + " |")
-            lines.append("|" + "|".join("---" for _ in columns) + "|")
-            for row in breakdown:
-                lines.append(
-                    "| " + " | ".join(_fmt(row.get(col, "")) for col in columns) + " |"
-                )
-            lines.append("")
-
-    solver = document.get("solver")
-    if solver:
-        lines.append(
-            f"Solver: {solver.get('backend')}, {solver.get('node_count')} nodes, "
-            f"{solver.get('edge_count')} edges, converged={solver.get('converged')}."
-        )
-        lines.append("")
-
+def _md_table(columns: Sequence[str], rows: Sequence[Sequence[str]]) -> List[str]:
+    lines = ["| " + " | ".join(_md_escape(c) for c in columns) + " |",
+             "|" + "|".join("---" for _ in columns) + "|"]
+    for row in rows:
+        lines.append("| " + " | ".join(_md_escape(v) for v in row) + " |")
     return lines
 
 
 def render_markdown(document: Mapping[str, Any], options: Mapping[str, Any] = None) -> str:
     """The Markdown rendering: every section ``options['sections']`` enables,
     built only from *document* fields (never a re-derivation)."""
-    return "\n".join(_markdown_lines(document, options)) + "\n"
+    options = options or {}
+    sections = _sections(options)
+    lines: List[str] = [f"# {_md_escape(_title(document, options))}", ""]
+
+    for label, value in _facts(document):
+        lines.append(f"**{label}** {_md_escape(value)}  ")
+    lines.append("")
+
+    if sections.get("assumptions", True):
+        bullets = _assumptions_bullets(document)
+        if bullets:
+            lines.append("## Assumptions")
+            lines.append("")
+            for prefix, text in bullets:
+                md_prefix = f"_{prefix.strip()}_ " if prefix else ""
+                lines.append(f"- {md_prefix}{_md_escape(text)}")
+            lines.append("")
+
+    if sections.get("selection", True):
+        nets = _net_names(document)
+        if nets:
+            lines.append("## Net selection")
+            lines.append("")
+            lines.append(f"Reporting on {len(nets)} net(s): "
+                         + ", ".join(f"`{_md_escape(name)}`" for name in nets))
+            lines.append("")
+
+    if sections.get("summary", True):
+        rows = _summary_rows(document)
+        if rows:
+            lines.append("## Summary")
+            lines.append("")
+            lines.extend(_md_table(["Metric", "Value", "Unit"], rows))
+            lines.append("")
+        for line in _ohms_lines(document):
+            lines.append(line)
+            lines.append("")
+        pct = _summary_percentages(document)
+        if pct:
+            lines.extend(_md_escape(line) for line in pct)
+            lines.append("")
+
+    if sections.get("detail", True):
+        breakdown = _breakdown_table(document)
+        if breakdown:
+            lines.append("## Detail")
+            lines.append("")
+            lines.extend(_md_table(*breakdown))
+            lines.append("")
+        effective = _effective_inputs_table(document)
+        if effective:
+            lines.append("### Effective inputs")
+            lines.append("")
+            lines.extend(_md_table(*effective))
+            lines.append("")
+        solver_line = _solver_line(document)
+        if solver_line:
+            lines.append(_md_escape(solver_line))
+            lines.append("")
+
+    return "\n".join(lines) + "\n"
 
 
-_HEADING_RE = re.compile(r"^#+\s*")
+# ---------------------------------------------------------------------------
+# Plain text -- no Markdown syntax is ever introduced, so no data value is
+# ever at risk of being mistaken for it; nothing here is stripped or escaped.
+# ---------------------------------------------------------------------------
+
+
+def _text_table(columns: Sequence[str], rows: Sequence[Sequence[str]]) -> List[str]:
+    lines = [" | ".join(columns)]
+    for row in rows:
+        lines.append(" | ".join(row))
+    return lines
 
 
 def render_text(document: Mapping[str, Any], options: Mapping[str, Any] = None) -> str:
-    """The plain-text rendering: `render_markdown`'s own lines with Markdown
-    punctuation stripped, so text and Markdown can never disagree on content,
-    only on decoration."""
-    out: List[str] = []
-    for line in _markdown_lines(document, options):
-        stripped = line.strip()
-        if stripped and set(stripped.replace(" ", "")) <= {"|", "-"}:
-            continue
-        line = line.replace("|", " ").replace("**", "").replace("`", "")
-        line = _HEADING_RE.sub("", line)
-        out.append(line.rstrip())
-    return "\n".join(out) + "\n"
+    """The plain-text rendering. Built from the same data-extraction helpers
+    as `render_markdown`, but never derived *from* `render_markdown`'s output
+    -- no Markdown syntax is introduced here, so there is nothing to strip
+    and no data value (a run ID, a warning, a table cell) can be corrupted by
+    stripping it (coordinator review round 1, finding 2)."""
+    options = options or {}
+    sections = _sections(options)
+    lines: List[str] = [_title(document, options), ""]
+
+    for label, value in _facts(document):
+        lines.append(f"{label}: {value}")
+    lines.append("")
+
+    if sections.get("assumptions", True):
+        bullets = _assumptions_bullets(document)
+        if bullets:
+            lines.append("Assumptions")
+            lines.append("")
+            for prefix, text in bullets:
+                lines.append(f"- {prefix}{text}")
+            lines.append("")
+
+    if sections.get("selection", True):
+        nets = _net_names(document)
+        if nets:
+            lines.append("Net selection")
+            lines.append("")
+            lines.append(f"Reporting on {len(nets)} net(s): " + ", ".join(nets))
+            lines.append("")
+
+    if sections.get("summary", True):
+        rows = _summary_rows(document)
+        if rows:
+            lines.append("Summary")
+            lines.append("")
+            lines.extend(_text_table(["Metric", "Value", "Unit"], rows))
+            lines.append("")
+        for line in _ohms_lines(document):
+            lines.append(line)
+            lines.append("")
+        pct = _summary_percentages(document)
+        if pct:
+            lines.extend(pct)
+            lines.append("")
+
+    if sections.get("detail", True):
+        breakdown = _breakdown_table(document)
+        if breakdown:
+            lines.append("Detail")
+            lines.append("")
+            lines.extend(_text_table(*breakdown))
+            lines.append("")
+        effective = _effective_inputs_table(document)
+        if effective:
+            lines.append("Effective inputs")
+            lines.append("")
+            lines.extend(_text_table(*effective))
+            lines.append("")
+        solver_line = _solver_line(document)
+        if solver_line:
+            lines.append(solver_line)
+            lines.append("")
+
+    return "\n".join(lines) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -196,6 +438,38 @@ _PDF_TOP = 752
 _PDF_BOTTOM = 40
 _PDF_WRAP_COLUMNS = 96
 _PDF_LINES_PER_PAGE = max(1, (_PDF_TOP - _PDF_BOTTOM) // _PDF_LEADING)
+
+# The Courier base-14 font has no embedded Unicode support (ADR-003: no
+# third-party PDF/font library), so a character outside Latin-1 needs an
+# explicit, faithful spelling rather than being silently dropped to "?"
+# (coordinator review round 1, finding 2).
+_PDF_CHAR_MAP = {
+    "Ω": "Ohm",   # Ω GREEK CAPITAL LETTER OMEGA
+    "ω": "ohm",   # ω GREEK SMALL LETTER OMEGA
+    "µ": "u",     # µ MICRO SIGN
+    "μ": "u",     # μ GREEK SMALL LETTER MU
+    "°": "deg",   # ° DEGREE SIGN
+    "±": "+/-",   # ± PLUS-MINUS SIGN
+}
+
+
+def _pdf_textify(text: str) -> str:
+    """A deterministic Latin-1-safe representation of *text* for the
+    Courier base-14 font. Known engineering symbols get their documented
+    spelling (`_PDF_CHAR_MAP`); anything else outside Latin-1 is NFKD-
+    decomposed to ASCII and, failing that, shown as an explicit ``\\uXXXX``
+    escape -- visible and greppable, never a silent ``'?'``."""
+    out = []
+    for ch in text:
+        mapped = _PDF_CHAR_MAP.get(ch)
+        if mapped is not None:
+            out.append(mapped)
+        elif ord(ch) < 256:
+            out.append(ch)
+        else:
+            decomposed = unicodedata.normalize("NFKD", ch).encode("ascii", "ignore").decode("ascii")
+            out.append(decomposed if decomposed else f"\\u{ord(ch):04x}")
+    return "".join(out)
 
 
 def _escape_pdf_text(text: str) -> str:
@@ -224,7 +498,7 @@ def _pdf_page_stream(lines: Sequence[str]) -> bytes:
              f"{_PDF_LEADING} TL".encode("latin-1"),
              f"{_PDF_LEFT} {_PDF_TOP} Td".encode("latin-1")]
     for i, line in enumerate(lines):
-        text = _escape_pdf_text(line).encode("latin-1", "replace")
+        text = _escape_pdf_text(_pdf_textify(line)).encode("latin-1")
         if i:
             parts.append(b"T*")
         parts.append(b"(" + text + b") Tj")
