@@ -19,17 +19,24 @@ version of this module decorated first and stripped markup from the *same*
 rendered text to get the plain-text form, which silently corrupted any data
 value that happened to contain ``|``, `` ` ``, or ``**`` (a run ID, a warning
 string, a table cell). Decoration is now applied only in ``render_markdown``,
-only to *this module's own* literal syntax, via `_md_escape`, which escapes
-just the characters Markdown gives special meaning to -- so a data value is
+only to *this module's own* literal syntax, via `_md_escape` (ordinary prose/
+table text) or `_md_code_span` (a CommonMark code span, where backslash
+escapes do not apply -- round 2 found `_md_escape` wrapped in a plain
+single-backtick span still broke on a net name containing a backtick, and
+still rendered an escaped pipe's backslash literally) -- so a data value is
 never mistaken for the markup surrounding it, and `render_text` never touches
 Markdown syntax at all.
 
 ``render_pdf`` lays `render_text`'s own lines onto Courier-font pages (a
 minimal, dependency-free PDF writer -- the package declares no mandatory
-runtime dependencies, ADR-003). The Courier base-14 font only supports
-Latin-1/WinAnsi code points, so `_pdf_textify` gives known engineering symbols
-outside that range an explicit, documented spelling (``"Ω"`` -> ``"Ohm"``)
-instead of silently collapsing them to ``"?"``.
+runtime dependencies, ADR-003). The font declares ``/Encoding
+/WinAnsiEncoding`` (round 2: an undeclared encoding fell back to Courier's
+built-in StandardEncoding, silently misrendering accented Latin-1 characters
+as unrelated glyphs), and `_pdf_textify` gives known engineering symbols
+outside the WinAnsi-safe range an explicit, documented spelling
+(``"Ω"`` -> ``"Ohm"``) instead of silently collapsing them to ``"?"`` --
+applied once, to the whole line, *before* wrapping/pagination (round 2: an
+expanding substitution applied after wrapping could overrun the page width).
 
 Layer contract (ARCH-002): standard library only. No Qt, no wx, no KiCad, no
 file I/O (callers decide whether/where to write the returned bytes/str).
@@ -259,18 +266,56 @@ def render_json(document: Mapping[str, Any], options: Mapping[str, Any] = None) 
 
 
 def _md_escape(value: Any) -> str:
-    """Escape the Markdown characters this renderer relies on for structure
-    (table-cell separators, code-span/emphasis delimiters) and flatten a
-    literal newline (illegal inside a table cell) to a space. Applied to
-    every *data* value this renderer places next to its own Markdown syntax
-    -- never to the renderer's own literal headings/labels -- so a run ID
-    containing ``|`` or a warning containing `` ` `` or ``**`` cannot corrupt
-    the document's structure (coordinator review round 1, finding 2)."""
+    """Backslash-escape *value* for use as ordinary Markdown prose/table text
+    (never inside a code span -- see `_md_code_span` for that), and flatten a
+    literal newline (illegal inside a table cell) to a space.
+
+    Escapes every CommonMark-escapable character this renderer's own syntax
+    or a conformant parser's *other* constructs could mistake data for:
+    backslash, `` ` ``/``*`` (this renderer's own code-span/emphasis/bold
+    delimiters), ``|`` (table-cell separator), ``_`` (emphasis), and ``<``/
+    ``>``/``[``/``]`` (raw HTML and link syntax). Coordinator review round 2,
+    finding 1: round 1 escaped only `` ` ``/``*``/``|``, so a warning like
+    ``"_literal_ and <tag>signal</tag>"`` still rendered as emphasis and raw
+    HTML rather than its literal text."""
     text = str(value)
     text = text.replace("\\", "\\\\")
-    for ch in ("`", "*", "|"):
+    for ch in ("`", "*", "_", "<", ">", "[", "]", "|"):
         text = text.replace(ch, "\\" + ch)
     return text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
+def _md_code_span(value: Any) -> str:
+    """Wrap *value* in a CommonMark code span that is safe for *any* content,
+    including backticks and pipes.
+
+    Backslash escapes do not apply inside a code span (coordinator review
+    round 2, finding 1): round 1's ``` `{_md_escape(name)}` ``` produced
+    ``` `NET\\|A` ``` (a literal backslash shown to the reader, since the
+    escape is never processed there) and, worse, ``` `NET\\` ``A` ``` for a
+    name containing a backtick -- the inserted backslash does not stop the
+    first backtick in the data from closing the span early. Per CommonMark's
+    own code-span algorithm, this instead chooses a backtick delimiter run
+    one longer than the longest run already inside *value* (so the content's
+    backticks can never be confused with the delimiter) and pads with a
+    single space on a side that would otherwise touch the content's own
+    leading/trailing backtick -- no backslash escaping at all, because the
+    content is carried verbatim."""
+    text = str(value).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    longest_run = 0
+    current_run = 0
+    for ch in text:
+        if ch == "`":
+            current_run += 1
+            longest_run = max(longest_run, current_run)
+        else:
+            current_run = 0
+    delimiter = "`" * (longest_run + 1)
+    if text.startswith("`"):
+        text = " " + text
+    if text.endswith("`"):
+        text = text + " "
+    return f"{delimiter}{text}{delimiter}"
 
 
 def _md_table(columns: Sequence[str], rows: Sequence[Sequence[str]]) -> List[str]:
@@ -308,7 +353,7 @@ def render_markdown(document: Mapping[str, Any], options: Mapping[str, Any] = No
             lines.append("## Net selection")
             lines.append("")
             lines.append(f"Reporting on {len(nets)} net(s): "
-                         + ", ".join(f"`{_md_escape(name)}`" for name in nets))
+                         + ", ".join(_md_code_span(name) for name in nets))
             lines.append("")
 
     if sections.get("summary", True):
@@ -452,19 +497,40 @@ _PDF_CHAR_MAP = {
     "±": "+/-",   # ± PLUS-MINUS SIGN
 }
 
+# The byte ranges `_pdf_textify` ever passes through unchanged: printable
+# ASCII, plus the Latin-1-supplement range (0xA0-0xFF) where WinAnsiEncoding
+# (the encoding `_pdf_bytes` now declares on the font, below) agrees exactly
+# with Latin-1/ISO-8859-1. A character in neither range -- including 0x7F-0x9F,
+# where WinAnsi and Latin-1 *disagree* -- is never passed through raw; it goes
+# through the NFKD/\\uXXXX fallback below instead (coordinator review round 2,
+# finding 2: the font object previously declared no ``/Encoding`` at all, so a
+# conforming reader fell back to Courier's built-in StandardEncoding, which
+# does not place Latin-1 glyphs at these byte values -- "café" misrendered as
+# "cafØ" even though `_pdf_textify` itself passed the accented characters
+# through unchanged).
+_PDF_SAFE_RANGES = ((0x20, 0x7E), (0xA0, 0xFF))
+
 
 def _pdf_textify(text: str) -> str:
-    """A deterministic Latin-1-safe representation of *text* for the
+    """A deterministic WinAnsiEncoding-safe representation of *text* for the
     Courier base-14 font. Known engineering symbols get their documented
-    spelling (`_PDF_CHAR_MAP`); anything else outside Latin-1 is NFKD-
-    decomposed to ASCII and, failing that, shown as an explicit ``\\uXXXX``
-    escape -- visible and greppable, never a silent ``'?'``."""
+    spelling (`_PDF_CHAR_MAP`); anything else outside `_PDF_SAFE_RANGES` is
+    NFKD-decomposed to ASCII and, failing that, shown as an explicit
+    ``\\uXXXX`` escape -- visible and greppable, never a silent ``'?'`` or a
+    character the declared encoding would silently re-map to an unrelated
+    glyph.
+
+    Must run exactly once, on the *whole* line, before wrapping/pagination
+    (coordinator review round 2, finding 3): a character this function
+    expands (``"Ω"`` -> ``"Ohm"``, an unmappable character -> ``"\\u96fb"``)
+    is 1 source character but up to 6 drawn glyphs, so wrapping the original,
+    un-expanded text can let an expanded line overrun the page width."""
     out = []
     for ch in text:
         mapped = _PDF_CHAR_MAP.get(ch)
         if mapped is not None:
             out.append(mapped)
-        elif ord(ch) < 256:
+        elif any(lo <= ord(ch) <= hi for lo, hi in _PDF_SAFE_RANGES):
             out.append(ch)
         else:
             decomposed = unicodedata.normalize("NFKD", ch).encode("ascii", "ignore").decode("ascii")
@@ -494,11 +560,14 @@ def _paginate(lines: Sequence[str]) -> List[List[str]]:
 
 
 def _pdf_page_stream(lines: Sequence[str]) -> bytes:
+    """*lines* must already be `_pdf_textify`-ed (see `render_pdf`) -- this
+    only applies the PDF string-literal syntax escape (backslash/parens) and
+    encodes, so textify runs exactly once per line, before wrapping."""
     parts = [b"BT", f"/F1 {_PDF_FONT_SIZE} Tf".encode("latin-1"),
              f"{_PDF_LEADING} TL".encode("latin-1"),
              f"{_PDF_LEFT} {_PDF_TOP} Td".encode("latin-1")]
     for i, line in enumerate(lines):
-        text = _escape_pdf_text(_pdf_textify(line)).encode("latin-1")
+        text = _escape_pdf_text(line).encode("latin-1")
         if i:
             parts.append(b"T*")
         parts.append(b"(" + text + b") Tj")
@@ -521,7 +590,16 @@ def _pdf_bytes(pages_lines: Sequence[Sequence[str]]) -> bytes:
             " ".join(f"{3 + i} 0 R" for i in range(n)) +
             f"] /Count {n} >>"
         ).encode("latin-1"),
-        font_num: b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
+        # /Encoding /WinAnsiEncoding (coordinator review round 2, finding 2):
+        # without it, a conforming reader uses Courier's built-in
+        # StandardEncoding for bytes >= 0x80, which does not place Latin-1
+        # glyphs at the same code points _pdf_textify emits them at -- an
+        # accented character would render as a wrong, unrelated glyph rather
+        # than the one _PDF_SAFE_RANGES assumes. WinAnsiEncoding matches
+        # Latin-1/ISO-8859-1 exactly over the 0xA0-0xFF range this module
+        # ever emits raw.
+        font_num: b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier "
+                  b"/Encoding /WinAnsiEncoding >>",
     }
     for i, lines in enumerate(pages_lines):
         page_num = 3 + i
@@ -562,9 +640,17 @@ def render_pdf(document: Mapping[str, Any], options: Mapping[str, Any] = None) -
     Pure Python, no third-party dependency and no Qt/wx -- the package
     declares no mandatory runtime dependencies (ADR-003) and the report layer
     must not import a GUI toolkit (ARCH-002).
+
+    `_pdf_textify` runs here, once per line, *before* wrapping/pagination
+    (coordinator review round 2, finding 3): wrapping the original Unicode
+    text first and expanding characters afterward let an expanded line (one
+    source character can become up to six drawn glyphs) silently overrun the
+    page width. Wrapping the already-textified line instead measures exactly
+    what will be drawn.
     """
     text_lines = render_text(document, options).splitlines()
-    return _pdf_bytes(_paginate(text_lines))
+    textified_lines = [_pdf_textify(line) for line in text_lines]
+    return _pdf_bytes(_paginate(textified_lines))
 
 
 DEFAULT_RENDERERS = {

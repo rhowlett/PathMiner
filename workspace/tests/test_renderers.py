@@ -32,6 +32,7 @@ from pathminer.report.document import result_to_document
 from pathminer.report.registry import ReportRegistry
 from pathminer.report.render import (
     DEFAULT_RENDERERS,
+    _PDF_WRAP_COLUMNS,
     _md_escape,
     render_json,
     render_markdown,
@@ -39,6 +40,75 @@ from pathminer.report.render import (
     render_text,
 )
 from pathminer.report.resistance import register as register_resistance_report
+
+# ---------------------------------------------------------------------------
+# Independent CommonMark helpers (coordinator review round 2, finding 1):
+# re-implementations of the *reader* side of CommonMark's backslash-escape
+# and code-span rules, written independently of pathminer.report.render's
+# writer-side _md_escape/_md_code_span, so a test built on these is a real
+# check against Markdown semantics and not a restatement of the
+# implementation (`assert _md_escape(x) in md` alone would be circular).
+# ---------------------------------------------------------------------------
+
+_COMMONMARK_ESCAPABLE = set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+
+
+def _commonmark_unescape(text: str) -> str:
+    """CommonMark section 2.4: a backslash before an ASCII punctuation
+    character is that literal character (the backslash is not shown)."""
+    out = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text) and text[i + 1] in _COMMONMARK_ESCAPABLE:
+            out.append(text[i + 1])
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _commonmark_code_spans(text: str):
+    """CommonMark section 6.1's backtick-matching algorithm: a run of N
+    backticks opens a code span, closed only by another run of exactly N
+    backticks; the content between is literal (line endings become spaces,
+    and one leading/trailing space is stripped unless the content is all
+    spaces). Returns the literal content of every code span found, in order.
+    """
+    spans = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] != "`":
+            i += 1
+            continue
+        j = i
+        while j < n and text[j] == "`":
+            j += 1
+        opener_len = j - i
+        k = j
+        closed = False
+        while k < n:
+            if text[k] != "`":
+                k += 1
+                continue
+            m = k
+            while m < n and text[m] == "`":
+                m += 1
+            if m - k == opener_len:
+                content = text[j:k].replace("\n", " ")
+                if (content.startswith(" ") and content.endswith(" ")
+                        and content.strip() != ""):
+                    content = content[1:-1]
+                spans.append(content)
+                i = m
+                closed = True
+                break
+            k = m
+        if not closed:
+            i = j
+    return spans
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -76,14 +146,18 @@ def _registry():
 
 def _populated_result(run_id="run|alpha`beta"):
     """A result whose literal-content and provenance fields are deliberately
-    adversarial/populated (coordinator review round 1, findings 2 and 3): a
-    run ID containing Markdown-special characters, a warning containing
-    literal ``|``/`` ` ``/``**``, and every S7.5 provenance/solver field set."""
+    adversarial/populated (coordinator review rounds 1-2): a run ID
+    containing Markdown-special characters, warnings containing literal
+    ``|``/`` ` ``/``**``/``_``/``<``/``>``, and every S7.5 provenance/solver
+    field set."""
     base = _result(run_id="run-base")
     return dataclasses.replace(
         base,
         run_id=run_id,
-        warnings=("Keep A|B and `literal` **literal** unchanged",),
+        warnings=(
+            "Keep A|B and `literal` **literal** unchanged",
+            "_literal_ and <tag>signal</tag>",
+        ),
         effective_inputs=(
             EffectiveInput(
                 name="current_a",
@@ -101,13 +175,18 @@ def _populated_result(run_id="run|alpha`beta"):
     )
 
 
-def _extract_pdf_strings(pdf_bytes: bytes):
-    """Every literal ``(...)`` string drawn by a Tj operator, unescaped."""
+def _extract_pdf_strings(pdf_bytes: bytes, encoding: str = "latin-1"):
+    """Every literal ``(...)`` string drawn by a Tj operator, unescaped and
+    decoded under *encoding*. Defaults to ``"latin-1"`` for the ASCII-range
+    content most tests check; a test of the font's *declared* ``/Encoding``
+    (coordinator review round 2, finding 2) passes ``encoding="cp1252"`` --
+    the real-world codec for PDF's ``/WinAnsiEncoding`` -- as an independent
+    cross-check, not an assumption."""
     out = []
     for match in re.finditer(rb"\((?:\\.|[^()\\])*\)", pdf_bytes):
         raw = match.group(0)[1:-1]
         raw = raw.replace(rb"\)", b")").replace(rb"\(", b"(").replace(rb"\\", b"\\")
-        out.append(raw.decode("latin-1"))
+        out.append(raw.decode(encoding))
     return out
 
 
@@ -187,16 +266,25 @@ def test_render_text_preserves_literal_run_id_and_warning_verbatim():
 
 def test_render_markdown_escapes_but_never_corrupts_literal_content():
     """Markdown decorates its own syntax, so a data value containing that
-    same syntax is escaped (recoverable), never deleted."""
+    same syntax is escaped (recoverable), never deleted. Verified against an
+    independent CommonMark unescape, not merely that the output contains
+    `_md_escape(input)` -- which would only restate the implementation and
+    miss a parser actually misinterpreting the escaped form (coordinator
+    review round 2)."""
     result = _populated_result()
     doc = result_to_document(result)
     md = render_markdown(doc)
-    assert _md_escape(result.run_id) in md
+    unescaped = _commonmark_unescape(md)
+    assert result.run_id in unescaped
     for warning in result.warnings:
-        assert _md_escape(warning) in md
+        assert warning in unescaped
     # the un-escaped literal must not appear broken into pieces by a
     # destructive strip of '|'/'`'/'**':
     assert "Keep A B and literal literal unchanged" not in md
+    # a conformant parser must not see these as emphasis/raw HTML -- the
+    # un-escaped forms must not appear contiguously in the raw Markdown:
+    assert "_literal_" not in md
+    assert "<tag>signal</tag>" not in md
 
 
 def test_render_markdown_table_cell_escapes_pipe_and_newline_without_losing_data():
@@ -221,6 +309,35 @@ def test_render_markdown_table_cell_escapes_pipe_and_newline_without_losing_data
     assert "a|b\nc" in text  # plain text keeps the embedded newline and pipe
 
 
+def _result_with_net_name(net_name: str):
+    base = _result()
+    selection = SelectionModel(nets={net_name: NetSelection(net_name)})
+    scenario = dataclasses.replace(base.scenario, selection=selection)
+    return dataclasses.replace(base, scenario=scenario)
+
+
+def test_render_markdown_net_name_with_pipe_is_a_well_formed_code_span():
+    """Coordinator review round 2, finding 1: wrapping `_md_escape(name)` in
+    plain single backticks produced `` `NET\\|A` `` -- backslash escapes do
+    not apply inside a code span, so a conformant parser shows the backslash
+    literally rather than suppressing it. Verified with an independent
+    CommonMark code-span scanner, not by checking for the escaped string."""
+    doc = result_to_document(_result_with_net_name("NET|A"))
+    md = render_markdown(doc)
+    spans = _commonmark_code_spans(md)
+    assert "NET|A" in spans
+    assert "NET\\|A" not in spans
+
+
+def test_render_markdown_net_name_with_backtick_is_a_well_formed_code_span():
+    """A net name containing a backtick must not break the span open early
+    (round 1's single-backtick wrapper did exactly that)."""
+    doc = result_to_document(_result_with_net_name("NET`A"))
+    md = render_markdown(doc)
+    spans = _commonmark_code_spans(md)
+    assert "NET`A" in spans
+
+
 # ---------------------------------------------------------------------------
 # Populated provenance/result metadata rendered in every human-readable
 # format (coordinator review round 1, finding 3): these were already present
@@ -231,7 +348,13 @@ def test_render_markdown_table_cell_escapes_pipe_and_newline_without_losing_data
 def test_render_text_and_markdown_show_populated_provenance_and_solver_metadata():
     result = _populated_result()
     doc = result_to_document(result)
-    for content in (render_text(doc), render_markdown(doc)):
+    text = render_text(doc)
+    # Markdown escapes '_' (coordinator review round 2, finding 1), so a
+    # field name containing it ('runtime_s', 'current_a', 'RUN_OVERRIDE')
+    # must be recovered through an independent CommonMark unescape, not
+    # matched as a literal substring -- it is still present, just escaped.
+    md = _commonmark_unescape(render_markdown(doc))
+    for content in (text, md):
         assert "board-hash-123" in content
         assert "1.2.3" in content
         assert "Voltage margin: 12%" in content
@@ -308,6 +431,43 @@ def test_render_pdf_represents_ohm_unit_faithfully_not_as_question_mark():
     assert "?" not in strings
 
 
+def test_render_pdf_declares_winansi_encoding_on_the_font():
+    """Coordinator review round 2, finding 2: without a declared /Encoding, a
+    conforming reader falls back to Courier's built-in StandardEncoding for
+    bytes >= 0x80, which does not place Latin-1 glyphs at the same code
+    points _pdf_textify emits them at."""
+    doc = result_to_document(_result())
+    pdf_bytes = render_pdf(doc)
+    assert b"/Encoding /WinAnsiEncoding" in pdf_bytes
+
+
+def test_render_pdf_represents_accented_characters_under_its_declared_encoding():
+    """Independent reproduction: decode the drawn bytes with ``cp1252`` --
+    the real-world codec for PDF's ``/WinAnsiEncoding``, matching Latin-1
+    exactly over the 0xA0-0xFF range this module emits raw -- rather than
+    assuming Latin-1, so this verifies against the font's *declared*
+    encoding and not an assumption (coordinator review round 2, finding 2:
+    "café × ÷ é ñ ü" previously decoded, under the font's actual built-in
+    encoding, as "cafØ × ÷ Ø æ ü")."""
+    text = "café × ÷ é ñ ü"
+    result = dataclasses.replace(_result(), warnings=(text,))
+    doc = result_to_document(result)
+    pdf_bytes = render_pdf(doc)
+    assert b"/Encoding /WinAnsiEncoding" in pdf_bytes
+    decoded = " ".join(_extract_pdf_strings(pdf_bytes, encoding="cp1252"))
+    assert text in decoded
+
+
+def test_render_pdf_preserves_accepted_ohm_transliteration_alongside_accents():
+    """The previously-accepted Ω -> "Ohm" behaviour must still hold now that
+    the font declares an explicit encoding."""
+    doc = result_to_document(_result())
+    assert _result().units["R[A>B]"] == "Ω"
+    pdf_bytes = render_pdf(doc)
+    strings = " ".join(_extract_pdf_strings(pdf_bytes, encoding="cp1252"))
+    assert "Ohm" in strings
+
+
 def test_render_pdf_contains_populated_provenance_and_metric_value():
     result = _populated_result()
     doc = result_to_document(result)
@@ -329,6 +489,36 @@ def test_render_pdf_paginates_long_reports():
     # Count /Page objects distinctly from the single, plural /Pages object.
     page_objects = re.findall(rb"/Type /Page[^s]", pdf_bytes)
     assert len(page_objects) >= 2
+
+
+def test_render_pdf_wraps_after_expanding_characters_not_before():
+    """Coordinator review round 2, finding 3: a character that expands to
+    several drawn glyphs (an unmappable character -> a 6-character '\\uXXXX'
+    escape) must be expanded *before* the line is wrapped, or the expanded
+    line silently overruns the page width. 40 copies of '電' is 40 source
+    characters (comfortably inside the original 96-column wrap width) but
+    240 drawn characters once expanded."""
+    result = dataclasses.replace(_result(), warnings=("電" * 40,))
+    doc = result_to_document(result)
+    pdf_bytes = render_pdf(doc)
+    lines = _extract_pdf_strings(pdf_bytes)
+    assert lines
+    for line in lines:
+        assert len(line) <= _PDF_WRAP_COLUMNS
+    assert "\\u96fb" * 40 in "".join(lines)
+
+
+def test_render_pdf_wraps_after_expanding_ohm_not_before():
+    """Same defect, via the already-accepted Ω -> 'Ohm' expansion: 50 copies
+    of 'Ω' is 50 source characters but 150 drawn characters."""
+    result = dataclasses.replace(_result(), warnings=("Ω" * 50,))
+    doc = result_to_document(result)
+    pdf_bytes = render_pdf(doc)
+    lines = _extract_pdf_strings(pdf_bytes)
+    assert lines
+    for line in lines:
+        assert len(line) <= _PDF_WRAP_COLUMNS
+    assert "Ohm" * 50 in "".join(lines)
 
 
 # ---------------------------------------------------------------------------
