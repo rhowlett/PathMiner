@@ -1,0 +1,32 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.invalid/report_options.schema.json",
+  "title": "PathMiner report rendering options",
+  "description": "ARCH-008/AUTO-005 report-registry options. These options steer how a registered report type's human-readable renderers (text, Markdown, PDF) present a canonical AnalysisResult -- they never change the canonical JSON document itself (AUTO-003: JSON is the one canonical machine output; text/Markdown/PDF are renderings of it). 'sections' field names and defaults mirror pathminer.models.scenario.ReportSections / schema/analysis_profile.schema.json's 'report' object exactly (the v0.13 options.sections toggles), so a report type can reuse a project's existing section preferences without a translation layer.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^v?\\d+\\.\\d+(\\.\\d+)?$",
+      "default": "1.0"
+    },
+    "title": {
+      "type": ["string", "null"],
+      "default": null,
+      "description": "An optional report title override; null uses the report type's own default title."
+    },
+    "sections": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "assumptions": { "type": "boolean", "default": true },
+        "stackup": { "type": "boolean", "default": true },
+        "selection": { "type": "boolean", "default": true },
+        "summary": { "type": "boolean", "default": true },
+        "detail": { "type": "boolean", "default": true },
+        "notes": { "type": "boolean", "default": true }
+      }
+    }
+  }
+}
