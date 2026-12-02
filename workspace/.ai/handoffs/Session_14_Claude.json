@@ -1,0 +1,120 @@
+{
+  "session": 14,
+  "ai": "Claude",
+  "model": "claude-sonnet-5",
+  "speed": "not-applicable",
+  "effort": "high",
+  "status": "READY_FOR_REVIEW",
+  "base_commit": "2c3fe07341f8696a093e5ed6df555bbaa74b3c2e",
+  "final_commit": "196cb856fb78f7f02a770f19afe41c218d303934",
+  "branch": "ai/session-14-claude-report-registry",
+  "patch_checksum": null,
+  "punch_items": [
+    {
+      "id": "ARCH-008",
+      "role": "closure owner",
+      "status": "verified",
+      "evidence": "pathminer/report/registry.py's ReportRegistry/ReportType implement the registration contract (ID, options schema, runner, renderers); pathminer/report/resistance.py registers 'resistance' as the only report type, which tests/test_report_registry.py::test_resistance_is_registered_first_report_type demonstrates starting from an empty registry. Adding a second type (test_registering_a_second_report_type_does_not_touch_the_first) leaves the resistance ReportType object unchanged (identity-checked), so registering a new type enlarges nothing else (ARCH-008 objective). Done-when ('resistance reporting is the first registered implementation') is fully demonstrated now; it does not depend on any later session."
+    },
+    {
+      "id": "AUTO-003",
+      "role": "closure owner",
+      "status": "implemented",
+      "evidence": "pathminer/report/document.py's result_to_document builds one canonical JSON document per AnalysisResult (validated against schema/result.schema.json via the existing pathminer.storage.schema.validate_document). pathminer/report/render.py's render_json/render_text/render_markdown/render_pdf are each built from that same document (text and pdf are both derived from render_markdown's line list), so they cannot disagree. tests/test_renderers.py::test_all_formats_agree_on_run_id_and_verdict_and_metric and ::test_rendering_twice_is_byte_identical_for_every_format demonstrate field-for-field agreement across json/text/markdown/pdf for one run. Left at 'implemented', not 'verified'/'closed': the Done-when clause names GUI and CLI agreement too, and neither exists yet to test against (CLI is Session 15; GUI reporting is Session 16/20). This session makes that future agreement structurally inevitable (one canonical document, no renderer re-derives anything) but cannot demonstrate it end-to-end yet."
+    },
+    {
+      "id": "AUTO-005",
+      "role": "closure owner",
+      "status": "verified",
+      "evidence": "pathminer/report/selection.py's ImmutableRunStore selects a run once by run_id (put) and refuses a second put for the same run_id (RunSelectionError); select always returns the identical object, never a copy (AnalysisResult is itself a frozen dataclass of frozen/deep-frozen contracts, so there is no attribute path to rewrite in place either way). tests/test_report_registry.py::test_generating_a_report_does_not_change_the_stored_run renders the same run twice and asserts byte-identical output and that store.select(...) still returns the original object by identity -- the exact Done-when clause ('changing a report never mutates the source analysis run'). pathminer/report/templates.py's TemplateStore adds the 'report templates' half of AUTO-005: named, pre-validated (against the report type's own options schema) option sets reusable across runs, demonstrated in test_template_applies_to_any_run_independently rendering one template against two different runs."
+    }
+  ],
+  "files": {
+    "added": [
+      "pathminer/report/document.py",
+      "pathminer/report/registry.py",
+      "pathminer/report/render.py",
+      "pathminer/report/resistance.py",
+      "pathminer/report/selection.py",
+      "pathminer/report/templates.py",
+      "schema/report_options.schema.json",
+      "tests/test_report_registry.py",
+      "tests/test_renderers.py"
+    ],
+    "modified": [
+      "pathminer/report/__init__.py"
+    ],
+    "removed": []
+  },
+  "apis_changed": [
+    "pathminer.report.document (new module): ReportDocumentError(ValueError); result_to_document(result: AnalysisResult) -> Dict[str, Any] -- the canonical JSON document, validated against schema/result.schema.json via pathminer.storage.schema.validate_document before returning.",
+    "pathminer.report.registry (new module): ReportRegistryError, ReportOptionsError(ValueError, carries report_id/errors); ReportType(report_id, options_schema, runner, renderers) [frozen; requires a 'json' renderer] with .resolve_options(options)->dict [schema defaults merged in, validated, raises ReportOptionsError] and .formats()->tuple; ReportRegistry() with .register(report_id, *, options_schema, runner, renderers)->ReportType [raises on duplicate id], .unregister(report_id), .get(report_id)->ReportType, .registered()->tuple, .render(report_id, result, *, options=None, formats=('json',))->Dict[str, Any] [builds the document once via the runner, then renders every requested format from it].",
+    "pathminer.report.render (new module): render_json(document, options=None)->str [canonical, deterministic, ignores options]; render_markdown(document, options=None)->str; render_text(document, options=None)->str [render_markdown's lines with Markdown decoration stripped]; render_pdf(document, options=None)->bytes [pure-Python, dependency-free PDF: render_text's lines laid onto Courier-font Letter pages, paginated, with a minimal valid xref/trailer]; DEFAULT_RENDERERS = {'json':..., 'text':..., 'markdown':..., 'pdf':...}. Options recognised: {'title': str|None, 'sections': {assumptions,stackup,selection,summary,detail,notes: bool}} (mirrors pathminer.models.scenario.ReportSections).",
+    "pathminer.report.selection (new module): RunSelectionError(ValueError); ImmutableRunStore() with .put(result: AnalysisResult) [raises RunSelectionError on a duplicate run_id or a non-AnalysisResult], .select(run_id)->AnalysisResult [raises RunSelectionError if unselected], .run_ids()->tuple, __contains__, __len__.",
+    "pathminer.report.templates (new module): TemplateError(ValueError); ReportTemplate(name, report_id, options) [frozen]; TemplateStore(registry: ReportRegistry) with .save(name, report_id, options=None)->ReportTemplate [validates via ReportType.resolve_options, upserts], .get(name)->ReportTemplate, .names()->tuple, .remove(name).",
+    "pathminer.report.resistance (new module): REPORT_OPTIONS_SCHEMA_PATH; load_report_options_schema()->Mapping; register(registry: ReportRegistry)->ReportType -- registers 'resistance' (pathminer.analysis.resistance.RESISTANCE_ANALYSIS_TYPE) with a runner that rejects a non-matching analysis_type and otherwise calls result_to_document, and renderers=DEFAULT_RENDERERS.",
+    "pathminer.report (package __init__.py): now re-exports the above public names (previously a docstring-only stub with no symbols)."
+  ],
+  "schemas_changed": [
+    "schema/report_options.schema.json (new): report-rendering options -- 'schema_version', optional 'title', and 'sections' (boolean toggles mirroring pathminer.models.scenario.ReportSections / schema/analysis_profile.schema.json's 'report' object). Not registered into pathminer.storage.schema's SCHEMA_FILES/CURRENT_SCHEMA_VERSIONS table (that module is outside this session's write scope); ReportType.resolve_options validates against it directly with pathminer.storage.schema's existing generic validate(doc, schema) function instead."
+  ],
+  "compatibility_consequences": [
+    "Additive only: six new modules under pathminer/report/, one new schema file, two new test files, and pathminer/report/__init__.py changed from a docstring-only stub to re-export the new public API (no prior symbols existed to break). No existing public API, schema (other than the new file), default, unit, tolerance, or numerical behavior changed. tools/pcb_trace_resistance.py was not touched. v0.13 legacy selftest still 118/118; pre-existing full suite unchanged (1057) plus 45 new Session 14 tests, 0 regressions."
+  ],
+  "tests": [
+    {
+      "command": "python3 -m pytest -q tests/test_report_registry.py tests/test_renderers.py",
+      "exit_code": 0,
+      "result": "45 passed (test_report_registry.py 31, test_renderers.py 14)",
+      "runtime_seconds": 0.38
+    },
+    {
+      "command": "python3 -m pytest -q",
+      "exit_code": 0,
+      "result": "1102 passed, 1 warning (pre-existing zipfile duplicate-name UserWarning in tests/test_bundle.py, unrelated); baseline before this session 1057; +45; 0 regressions",
+      "runtime_seconds": 15.3
+    },
+    {
+      "command": "python3 tools/pcb_trace_resistance.py --selftest",
+      "exit_code": 0,
+      "result": "118/118 checks passed (v0.13 numerical behavior preserved; this session never imports or edits tools/pcb_trace_resistance.py)",
+      "runtime_seconds": null
+    }
+  ],
+  "decisions": [
+    "result_to_document uses one generic recursive serializer (_jsonable) over AnalysisResult's own dataclass/FrozenMap/tuple/Enum shape, rather than hand-listing every field a second time -- the project's contracts (Session 09) are already built from exactly those four shapes, so walking them generically reproduces the schema's nested structure (scenario.selection, scenario.profile, verdict, solver, effective_inputs, breakdown, ...) without a parallel field list to keep in sync.",
+    "A dataclass field holding None is omitted from the document, not written as JSON null. Every contract module documents None as 'not set at this level' (AnalysisProfile fields, NetSelection.pairs, ...), and the nested analysis_profile/net_selection schemas mostly declare a 'default' rather than a nullable type, so they reject an explicit null for those fields; omitting the key is both schema-correct and the semantically honest 'this level set nothing' representation. AnalysisResult's own top-level optional fields (e.g. voltage_margin_pct) declare ['number','null'] and are never in the schema's 'required' list either way, so omitting them when unset validates identically to writing null.",
+    "Two narrow special cases in the generic serializer, each tied to a documented contract semantic rather than an arbitrary exception: OverrideLevel (an IntEnum, S7.4 precedence order) serializes by .name because the schema's effective_inputs[].effective.source enum is the string token ('SCHEMA_DEFAULT' .. 'RUN_OVERRIDE'), not the integer rank; PairRef serializes to its 'SOURCE>SINK' string form, the schema's pair-reference token, not a two-field object.",
+    "NetSelection.net_name is dropped when serializing (via a small _REDUNDANT_FIELDS table), because schema/pcb_net_selection.schema.json's nets.<net> object has no net_name property -- it is implied by the enclosing map key, matching how pathminer.storage.schema.document_from_selection_model already treats it.",
+    "render_json ignores options and is the one format every report type must register (ReportType.__post_init__ raises if 'json' is missing): AUTO-003 makes JSON the canonical machine output, so a display preference (which sections to show) must never change it. render_text and render_pdf are both derived from render_markdown's line list specifically so the three human-readable formats cannot drift apart from each other or from the data render_json also carries.",
+    "render_pdf is a minimal, dependency-free, pure-Python PDF writer (no reportlab/fpdf -- neither is installed, and pyproject.toml declares no mandatory runtime dependencies, consistent with ADR-003's pure-Python-first policy). It lays render_text's lines onto Courier-font Letter pages with a hand-built object/xref/trailer structure; tests/test_renderers.py verifies the xref offsets actually point at each object's own 'N 0 obj' marker and that the rendered text is recoverable from the content stream's Tj strings.",
+    "schema/report_options.schema.json is validated with pathminer.storage.schema's existing generic validate(doc, schema) function, not validate_document(doc, kind) -- the latter requires registering a new kind into SCHEMA_FILES/CURRENT_SCHEMA_VERSIONS in pathminer/storage/schema.py, which is outside this session's owned write scope (pathminer/report/, tests/test_report_registry.py, tests/test_renderers.py, schema/report_options.schema.json only). ReportType.resolve_options therefore collects the schema's own '\"default\"' values itself (a small, local, schema-structural helper, not a storage-layer change) rather than reusing storage.schema's private default collector.",
+    "ImmutableRunStore and TemplateStore are deliberately separate and independent: saving a template never touches run selection, and selecting a run never validates or needs any template. They compose only at the call site (ReportRegistry.render(result=..., options=template.options)), so a future report-template persistence layer (if one is added under pathminer/storage/) can be swapped in without changing either class's contract.",
+    "The resistance report type's runner rejects any AnalysisResult whose analysis_type is not RESISTANCE_ANALYSIS_TYPE, reusing that constant from pathminer.analysis.resistance (Session 13) rather than a second hard-coded string literal -- a wrong-typed result fails loudly (ReportDocumentError) rather than silently rendering a resistance report over, say, a thermal result's incompatible metric set.",
+    "ImmutableRunStore is in-memory only and storage-agnostic by design: no pathminer.storage module currently writes a run's AnalysisResult to disk as a result.json (bundle.py documents the intended results/<run-id>/result.json path but nothing in the integrated codebase writes it yet), and pathminer/storage/ is outside this session's write scope. A future session that adds that writer/reader can feed ImmutableRunStore.put from it without any change to this module."
+  ],
+  "assumptions": [
+    "A report type's runner receives the already-constructed AnalysisResult the caller selected via ImmutableRunStore (or otherwise obtained); this session does not assume or require any particular source (a live job, a future bundle loader) for that object.",
+    "Future report types (thermal, power, signal, ...) register the same way resistance.py does -- their own options_schema/runner, reusing render.DEFAULT_RENDERERS unless they need a format-specific renderer of their own -- without any change to registry.py or render.py.",
+    "'stackup' and 'notes' (ReportSections toggle names carried over from v0.13/AnalysisProfile.report) have no corresponding field on the canonical AnalysisResult contract today; render_markdown/render_text accept and honour those toggles for forward compatibility, but they are currently no-ops (no stackup/notes content exists yet to show or hide). A future board-aware report type can populate them via breakdown/maps entries without any renderer change.",
+    "render_pdf's Courier-9pt/96-column wrap width is a presentation choice, not a contract: it comfortably fits the canonical document's current field widths (run IDs, metric labels, breakdown rows) without truncation in the fixtures exercised here; a report type emitting much longer lines may want a narrower wrap, which is a renderer-options addition, not a structural change."
+  ],
+  "deviations": [
+    "schema/report_options.schema.json was not registered into pathminer/storage/schema.py's SCHEMA_FILES/CURRENT_SCHEMA_VERSIONS (that file is outside this session's owned write scope); report options are validated directly with that module's existing generic validate() function instead of its kind-based validate_document(). No storage-layer file was edited.",
+    "AUTO-003 is reported 'implemented', not 'verified' or 'closed': its Done-when clause names GUI and CLI agreement, and this session builds neither (CLI is Session 15; GUI reporting is Session 16/20). The renderer layer's internal field-for-field agreement is fully verified by tests; the literal full clause awaits those later sessions consuming pathminer.report."
+  ],
+  "known_issues": [
+    "AUTO-003's Done-when ('GUI, CLI, and reports agree field-for-field') cannot be fully demonstrated until Session 15 (CLI) and a GUI reporting session (16/20) actually call into pathminer.report.registry.ReportRegistry rather than rendering independently; this session makes that agreement structurally guaranteed once they do, but has nothing yet to test it against.",
+    "'stackup' and 'notes' report-section toggles are accepted and validated but currently render nothing (no corresponding AnalysisResult field) -- see decisions/assumptions above; not a defect, just unpopulated until a future report type adds that content.",
+    "render_pdf encodes text as latin-1 with errors='replace': a non-latin-1 character (not expected in current engineering-text fields: run IDs, net names, ohm/unit labels) would be replaced rather than transliterated. No current AnalysisResult content exercises this path.",
+    "The pre-existing UserWarning from tests/test_bundle.py (zipfile duplicate entry, deliberate) is unrelated to this session."
+  ],
+  "dependent_session_impact": [
+    "Session 15 (CLI, exit codes, CI examples): the 'report' and 'bundle' subcommands should call pathminer.report.registry.ReportRegistry.render(report_id, result, options=..., formats=...) rather than reimplementing rendering; map a ReportRegistryError/ReportOptionsError/ReportDocumentError to the CLI's invalid-input exit code. This is also where AUTO-003's literal 'CLI' half of its Done-when becomes testable.",
+    "Session 16/20 (Application shell / Reports, Diagnostics and diagnostic bundles): the GUI Report tab should consume the same ReportRegistry/ImmutableRunStore/TemplateStore rather than any tab-local rendering logic, both to avoid re-deriving report content and to close AUTO-003's 'GUI' half.",
+    "Future power/thermal/signal analysis sessions: register their own report type the way pathminer/report/resistance.py does (ReportRegistry.register with their own options_schema/runner, reusing render.DEFAULT_RENDERERS unless a format-specific renderer is needed) -- no change to registry.py or render.py required.",
+    "Whichever future session adds a persisted run result (a result.json writer/reader under pathminer/storage/, completing the results/<run-id>/ layout bundle.py already documents): it should feed ImmutableRunStore.put from the loaded AnalysisResult; ImmutableRunStore itself needs no change since it is already storage-agnostic.",
+    "No breaking changes to any existing (integrated) API or schema; everything added here is new and unconsumed by any integrated session yet."
+  ],
+  "recommended_next_action": "Coordinator integration review. 9 new files + 1 modified (pathminer/report/__init__.py), 45 new tests (tests/test_report_registry.py 31, tests/test_renderers.py 14), full suite 1102 passed (baseline 1057, +45, 0 regressions), legacy selftest 118/118. ARCH-008 and AUTO-005 Done-when clauses fully demonstrated now (resistance is the first and only registered report type; a run is selected once and never mutated by report generation). Recommend leaving AUTO-003 open (implemented, not closed): its Done-when names GUI and CLI agreement, and this session makes that agreement structurally inevitable (one canonical document feeds every renderer) but cannot test it until Session 15 (CLI) and a GUI reporting session actually consume pathminer.report."
+}
