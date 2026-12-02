@@ -4,8 +4,8 @@
 - AI / model / speed / effort: Claude / claude-sonnet-5 / not-applicable / high
 - Branch / worktree: `ai/session-14-claude-report-registry`
 - Base commit: `2c3fe07341f8696a093e5ed6df555bbaa74b3c2e` (coordinator-supplied, prerequisites Session 09 + Session 10 integrated)
-- Final commit: `71f8b2ff7e3a61c429f6680938ca658ad9f0c138` (repair round 2 implementation)
-- Patch or commit checksum: n/a (commits on the session branch: `196cb85` round 1 impl, `df6b7ce` round 1 handoffs, `7e905e9` repair round 1 impl, `2ba76d3` repair round 1 handoffs, `71f8b2f` repair round 2 impl, plus this handoff update)
+- Final commit: `6361a42409130ccf11bd4d85f0646c7228b6de0e` (repair round 3 implementation)
+- Patch or commit checksum: n/a (commits on the session branch: `196cb85` round 1 impl, `df6b7ce` round 1 handoffs, `7e905e9` repair round 1 impl, `2ba76d3` repair round 1 handoffs, `71f8b2f` repair round 2 impl, `62a7202` repair round 2 handoffs, `6361a42` repair round 3 impl, plus this handoff update)
 
 ## Objective
 
@@ -143,6 +143,46 @@ regression tests (7 new, all in `tests/test_renderers.py`).
    the full expanded content (`"電" * 40`, `"Ohm" * 50`) survives intact
    across wrapped/paginated lines.
 
+## Repair round 3 (coordinator review)
+
+The coordinator's round-3 review confirmed round 1's four fixes and round
+2's three fixes are all accepted and must be preserved, and found two
+remaining defects, both in `pathminer/report/render.py`; both are fixed
+here with failing-first regression tests (5 new, all in
+`tests/test_renderers.py`).
+
+1. **Code-span padding changed net names.** Round 2's `_md_code_span` padded
+   only the side already touching a leading/trailing backtick (e.g. a name
+   starting with `` ` `` got a leading space added). CommonMark's own
+   code-span stripping rule removes a single space from each end only when
+   the content *both* begins and ends with a space — a one-sided pad never
+   satisfies that rule, so a name like `` `NET `` (leading backtick) parsed
+   back with a visible extra leading space (`` " `NET" ``) instead of the
+   original `` "`NET" ``. Fixed: pad both sides *together*, as a pair,
+   whenever either side needs it — content adjacent to a backtick, or
+   content that already begins and ends with its own genuine space. This
+   always triggers the stripping rule symmetrically, removing exactly the
+   pair just added and leaving the original content, including any of its
+   own real surrounding spaces, intact; content made entirely of spaces (or
+   empty) is left unpadded, since the rule never applies to it. Verified
+   with the existing independent `_commonmark_code_spans` scanner (round 2)
+   against leading-backtick, trailing-backtick, multiple-backtick-run, and
+   genuinely-space-padded net names.
+2. **Ordinary Markdown escaping missed entities and GFM strikethrough.**
+   `_md_escape` did not escape `&` or `~`, so a literal warning like
+   `"Literal &lt; and ~~unchanged~~"` was itself parsed by a conformant GFM
+   reader as a named character reference (rendering `<`) and a struck-through
+   span (removing the `~~` delimiters), rather than surviving as its
+   original text. Fixed: `&` and `~` added to `_md_escape`'s
+   escaped-character set. Verified with a second, independent, non-circular
+   helper (`_gfm_resolve_entities_and_strikethrough`) written specifically
+   because round 2's `_commonmark_unescape` only undoes backslash escapes
+   and cannot detect either construct — it resolves CommonMark entity/
+   numeric references and GFM double-tilde strikethrough, but only ever on
+   *raw* (non-backslash-escaped) `&`/`~` characters, exactly mirroring how a
+   real parser processes backslash escapes before considering any other
+   inline construct.
+
 ## What this session builds
 
 `pathminer/report/` was a docstring-only stub before this session (one line:
@@ -225,8 +265,8 @@ regression tests (7 new, all in `tests/test_renderers.py`).
 
 | Command | Exit | Result |
 |---|---|---|
-| `python3 -m pytest tests/test_report_registry.py tests/test_renderers.py` | 0 | 71 passed (43 + 28 — round 1's 45 plus 19 repair-round-1 plus 7 repair-round-2 regression tests) |
-| `python3 -m pytest` | 0 | 1128 passed, 1 warning (baseline 1057 + 71, 0 regressions; the 1 warning is `tests/test_bundle.py`'s pre-existing, deliberate zipfile duplicate-name `UserWarning`, unrelated to this session) |
+| `python3 -m pytest tests/test_report_registry.py tests/test_renderers.py` | 0 | 76 passed (43 + 33 — round 1's 45 plus 19 repair-round-1 plus 7 repair-round-2 plus 5 repair-round-3 regression tests) |
+| `python3 -m pytest` | 0 | 1133 passed, 1 warning (baseline 1057 + 76, 0 regressions; the 1 warning is `tests/test_bundle.py`'s pre-existing, deliberate zipfile duplicate-name `UserWarning`, unrelated to this session) |
 | `python3 tools/pcb_trace_resistance.py --selftest` | 0 | 118/118 (v0.13 numerical behavior preserved; this session never imports or edits `tools/pcb_trace_resistance.py`) |
 
 ## Key decisions
@@ -289,6 +329,15 @@ regression tests (7 new, all in `tests/test_renderers.py`).
   must be measured at its expanded width when the wrap width is decided, or
   content that fits pre-expansion can overflow the page post-expansion
   (repair round 2).
+- `_md_code_span` pads both sides of its content together, as a pair,
+  whenever either side needs it, instead of round 2's one-sided pad —
+  CommonMark's stripping rule only triggers when *both* ends have a space,
+  so a one-sided pad never gets undone by a real parser and leaves a
+  visible extra space (repair round 3).
+- `_md_escape` also escapes `&` and `~` — an unescaped `&` lets a literal
+  substring like `&lt;` be parsed as a named character reference, and an
+  unescaped `~` lets a literal `~~...~~` run be parsed as GFM strikethrough
+  (repair round 3).
 
 ## Known issues / deferred
 
@@ -312,6 +361,11 @@ regression tests (7 new, all in `tests/test_renderers.py`).
   ordering), all confined to `pathminer/report/render.py` — see "Repair
   round 2" above for detail and failing-first test names. Round 1's four
   fixes are confirmed preserved.
+- **Repair round 3 resolved:** both coordinator findings (code-span paired
+  padding, entity/GFM-strikethrough escaping), both confined to
+  `pathminer/report/render.py` — see "Repair round 3" above for detail and
+  failing-first test names. Round 1's four fixes and round 2's three fixes
+  are confirmed preserved.
 
 ## Dependent-session impact
 
@@ -331,7 +385,7 @@ regression tests (7 new, all in `tests/test_renderers.py`).
 
 ## Recommended next action
 
-Coordinator integration review (repair rounds 1 and 2 both addressed).
+Coordinator integration review (repair rounds 1, 2, and 3 all addressed).
 ARCH-008 and AUTO-005 fully demonstrated; AUTO-003 implemented and
 internally verified but recommended to stay open until a CLI and a GUI
 report surface both consume `pathminer.report`. Only the coordinator marks
