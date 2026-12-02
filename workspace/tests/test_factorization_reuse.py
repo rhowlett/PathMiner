@@ -419,3 +419,121 @@ def test_factorized_snapshot_resolves_terminals_at_construction():
     net.merge("A", "B")                                   # later mutation ignored
     assert fn.resistance(fn.terminals["src"], fn.terminals["dst"]).resistance == \
         pytest.approx(r)
+
+
+# ---------------------------------------------------------------------------
+# Round-2 repair: fingerprint covers terminals AND alias resolution (group 1)
+# ---------------------------------------------------------------------------
+
+
+def _net_with_terminals(terminals):
+    net = ResistorNetwork.from_edges([("A", "B", 1.0), ("B", "C", 2.0)])
+    net.terminals.update(terminals)
+    return net
+
+
+def test_network_fingerprint_includes_terminals():
+    """Same collapsed edges but different terminal targets → different digest."""
+    n1 = _net_with_terminals({"src": "A", "dst": "B"})
+    n2 = _net_with_terminals({"src": "A", "dst": "C"})
+    assert network_fingerprint(n1) != network_fingerprint(n2)
+    # ...and identical terminals still match (reuse preserved).
+    n3 = _net_with_terminals({"src": "A", "dst": "B"})
+    assert network_fingerprint(n1) == network_fingerprint(n3)
+
+
+def test_network_fingerprint_includes_alias_resolution():
+    """Same collapsed edges but a merge alias resolving differently → different."""
+    def build(alias_to):
+        net = ResistorNetwork.from_edges([("A", "B", 1.0), ("B", "C", 2.0)])
+        net.merge("alias", alias_to)
+        net.terminals.update({"src": "alias", "dst": "C"})
+        return net
+    a = build("A")
+    b = build("B")
+    assert a.edge_list() == b.edge_list()                  # collapsed edges equal
+    assert network_fingerprint(a) != network_fingerprint(b)
+
+
+def test_fingerprint_matches_factorized_network_fingerprint():
+    """network_fingerprint(net) equals the built object's .fingerprint."""
+    net = _net_with_terminals({"src": "A", "dst": "C"})
+    net.merge("alias", "B")
+    assert FactorizedNetwork(net).fingerprint == network_fingerprint(net)
+
+
+def test_cache_distinguishes_terminal_mappings():
+    """Direct cache level: a changed terminal mapping is not reused (group 1)."""
+    cache = FactorizationCache()
+    choice = select_model(has_pour=True, aspect=5.0)
+    n1 = _net_with_terminals({"src": "A", "dst": "B"})
+    n2 = _net_with_terminals({"src": "A", "dst": "C"})
+    k1 = effective_model_key("N", choice, revision=network_fingerprint(n1))
+    k2 = effective_model_key("N", choice, revision=network_fingerprint(n2))
+    f1 = cache.factorized(k1, lambda: n1)
+    f2 = cache.factorized(k2, lambda: n2)
+    assert f1 is not f2
+    assert f1.resistance(f1.terminals["src"], f1.terminals["dst"]).resistance == \
+        pytest.approx(1.0)
+    assert f2.resistance(f2.terminals["src"], f2.terminals["dst"]).resistance == \
+        pytest.approx(3.0)
+
+
+def test_cache_distinguishes_alias_resolution():
+    """Direct cache level: a changed merge-alias resolution is not reused."""
+    cache = FactorizationCache()
+    choice = select_model(has_pour=True, aspect=5.0)
+
+    def build(alias_to):
+        net = ResistorNetwork.from_edges([("A", "B", 1.0), ("B", "C", 2.0)])
+        net.merge("alias", alias_to)
+        net.terminals.update({"src": "alias", "dst": "C"})
+        return net
+
+    na, nb = build("A"), build("B")
+    fa = cache.factorized(effective_model_key("N", choice, revision=network_fingerprint(na)),
+                          lambda: na)
+    fb = cache.factorized(effective_model_key("N", choice, revision=network_fingerprint(nb)),
+                          lambda: nb)
+    assert fa.resistance(fa.terminals["src"], fa.terminals["dst"]).resistance == \
+        pytest.approx(3.0)                                  # alias->A : R(A,C)=1+2
+    assert fb.resistance(fb.terminals["src"], fb.terminals["dst"]).resistance == \
+        pytest.approx(2.0)                                  # alias->B : R(B,C)=2
+
+
+# ---------------------------------------------------------------------------
+# Round-2 repair: snapshot keeps merge-only aliases (group 2)
+# ---------------------------------------------------------------------------
+
+
+def test_factorized_resolves_merge_only_alias():
+    """An alias present only in the merge structure is a valid solve input."""
+    net = ResistorNetwork.from_edges([("A", "B", 1.0)])
+    net.merge("alias", "A")                                # 'alias' is no edge/terminal
+    live = net.two_terminal("alias", "B").resistance
+    fn = FactorizedNetwork(net)
+    assert fn.resistance("alias", "B").resistance == pytest.approx(live)
+    assert fn.resistance("alias", "B").resistance == pytest.approx(1.0)
+
+
+def test_factorized_resolves_chained_alias():
+    """A chain of merge-only aliases resolves to the right electrical node."""
+    net = ResistorNetwork.from_edges([("A", "B", 1.0), ("B", "C", 2.0)])
+    net.merge("a1", "A")
+    net.merge("a2", "a1")                                  # a2 -> a1 -> A
+    fn = FactorizedNetwork(net)
+    assert fn.resistance("a2", "C").resistance == pytest.approx(
+        net.two_terminal("a2", "C").resistance
+    )
+    assert fn.resistance("a2", "C").resistance == pytest.approx(3.0)
+
+
+def test_factorized_merge_only_alias_stable_after_source_mutation():
+    """The alias snapshot is independent of later source-network merges."""
+    net = ResistorNetwork.from_edges([("A", "B", 1.0)])
+    net.merge("alias", "A")
+    fn = FactorizedNetwork(net)
+    before = fn.resistance("alias", "B").resistance
+    net.merge("later", "B")                                # mutate the source
+    net.merge("alias", "B")                                # even re-point the alias
+    assert fn.resistance("alias", "B").resistance == pytest.approx(before)

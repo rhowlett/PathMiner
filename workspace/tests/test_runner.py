@@ -287,3 +287,71 @@ def test_cache_requires_cache_key():
     with pytest.raises(ValueError, match="cache_key"):
         make_resistance_analysis(_net, [PairRef("A", "B")], LADDER_CHOICE,
                                  cache=FactorizationCache(), cache_key=None)
+
+
+# ---------------------------------------------------------------------------
+# Round-2 repair: a shared cache does not reuse stale terminal/alias state
+# across runner-level cached analyses (coordinator group 1)
+# ---------------------------------------------------------------------------
+
+
+def _run_cached(cache, net, pair=PairRef("src", "dst")):
+    key = effective_model_key("N", LADDER_CHOICE, revision=network_fingerprint(net))
+    work = make_resistance_analysis(lambda: net, [pair], LADDER_CHOICE,
+                                    cache=cache, cache_key=key, run_id="r")
+    r = AnalysisRunner()
+    r.register(RESISTANCE_ANALYSIS_TYPE, work)
+    final = r.run(_scenario("N"), job_id="job-1")
+    assert final.status is JobStatus.SUCCEEDED
+    return final.result.metrics[f"R[{pair}]"]
+
+
+def _net_terms(terminals):
+    net = ResistorNetwork.from_edges([("A", "B", 1.0), ("B", "C", 2.0)])
+    net.terminals.update(terminals)
+    return net
+
+
+def test_runner_cache_distinguishes_terminal_mappings():
+    """The coordinator's runner-level repro: different terminals, one cache."""
+    cache = FactorizationCache()
+    r1 = _run_cached(cache, _net_terms({"src": "A", "dst": "B"}))
+    r2 = _run_cached(cache, _net_terms({"src": "A", "dst": "C"}))
+    assert r1 == pytest.approx(1.0)
+    assert r2 == pytest.approx(3.0)          # not the stale 1.0
+
+
+def test_runner_cache_distinguishes_alias_resolution():
+    """Runner-level: a merge alias resolving differently is not reused."""
+    def build(alias_to):
+        net = ResistorNetwork.from_edges([("A", "B", 1.0), ("B", "C", 2.0)])
+        net.merge("alias", alias_to)
+        net.terminals.update({"src": "alias", "dst": "C"})
+        return net
+
+    cache = FactorizationCache()
+    ra = _run_cached(cache, build("A"))
+    rb = _run_cached(cache, build("B"))
+    assert ra == pytest.approx(3.0)          # alias->A : R(A,C)
+    assert rb == pytest.approx(2.0)          # alias->B : R(B,C)
+
+
+def test_runner_cache_reuses_truly_unchanged_inputs():
+    """Unchanged terminals + edges + aliases still reuse (one build)."""
+    cache = FactorizationCache()
+    builds = {"n": 0}
+
+    def build():
+        builds["n"] += 1
+        return _net_terms({"src": "A", "dst": "C"})
+
+    key = effective_model_key("N", LADDER_CHOICE,
+                              revision=network_fingerprint(_net_terms({"src": "A", "dst": "C"})))
+    for job in ("job-1", "job-2"):
+        work = make_resistance_analysis(build, [PairRef("src", "dst")], LADDER_CHOICE,
+                                        cache=cache, cache_key=key, run_id="r")
+        r = AnalysisRunner()
+        r.register(RESISTANCE_ANALYSIS_TYPE, work)
+        assert r.run(_scenario("N"), job_id=job).status is JobStatus.SUCCEEDED
+    assert builds["n"] == 1                   # second run hit the cache
+    assert cache.hits == 1 and cache.misses == 1

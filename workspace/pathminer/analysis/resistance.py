@@ -222,26 +222,16 @@ class FactorizedNetwork:
         name: str = "",
     ) -> None:
         if isinstance(network, ResistorNetwork):
-            # Snapshot BOTH the edges (already collapsed through the merges) and
-            # the equipotential canonicalization at construction time, so this
-            # object is a coherent IMMUTABLE snapshot. A live bound
-            # ``network.canonical`` would let a later ``network.merge(...)`` change
-            # this object's answers and mix snapshot edges with new node identity
-            # (Session 13 repair, coordinator group 1). The snapshot covers every
-            # key a caller could legitimately address: pre-merge edge endpoints,
-            # terminal node keys, and the post-merge canonical keys themselves.
+            # A coherent IMMUTABLE snapshot: the collapsed edges, the terminal
+            # map, and the COMPLETE node canonicalization (including merge-only
+            # aliases that appear in no edge or terminal — Session 13 repair
+            # round 2, group 2). Snapshotting resolution rather than holding a
+            # live ``network.canonical`` means a later ``network.merge(...)``
+            # cannot change this object's answers or mix snapshot edges with new
+            # node identity (round 1, group 1).
             self._edges: List[Tuple[Hashable, Hashable, float]] = network.edge_list()
             self.terminals: Dict[str, Hashable] = dict(network.terminals)
-            canon: Dict[Hashable, Hashable] = {}
-            for e in network.edges:
-                canon.setdefault(e.u, network.canonical(e.u))
-                canon.setdefault(e.v, network.canonical(e.v))
-            for node in self.terminals.values():
-                canon.setdefault(node, network.canonical(node))
-            for u, v, _r in self._edges:
-                canon.setdefault(u, u)
-                canon.setdefault(v, v)
-            self._canon: Dict[Hashable, Hashable] = canon
+            self._canon: Dict[Hashable, Hashable] = _canonical_snapshot(network)
             self._canonical: Callable[[Hashable], Hashable] = \
                 lambda n: self._canon.get(n, n)
             self.notes: List[str] = list(network.notes)
@@ -253,10 +243,11 @@ class FactorizedNetwork:
             self.terminals = {}
             self.notes = []
             self.name = name
-        # A deterministic fingerprint of this snapshot's topology AND edge values,
-        # so a caller (or the cache) can detect when a rebuild represents the same
-        # electrical inputs (S8.18 reuse condition).
-        self.fingerprint = network_fingerprint(self._edges)
+        # A deterministic fingerprint of everything this snapshot resolves with —
+        # collapsed edges AND terminal/alias resolution — so the cache identity
+        # (via network_fingerprint used as the effective-model revision) can never
+        # reuse a factorization whose edges, terminals, or aliases differ (S8.18).
+        self.fingerprint = _identity_digest(self._edges, self.terminals, self._canon)
         self.backend = backend
         self.dense_limit = dense_limit
         self._factors: Dict[Hashable, Dict[str, Any]] = {}
@@ -452,43 +443,124 @@ class FactorizedNetwork:
 # Factorization cache keyed by the effective model
 #
 # Cache-validity contract (S8.18): a factorization may be reused ONLY when the
-# topology AND every edge value are unchanged. A key of net/model/pitch alone is
-# not sufficient — the same net can be rebuilt from a different board, different
-# per-pair/zone overrides, or edited copper, all under the same net name, model,
-# and pitch. The key therefore also carries an immutable *revision*: a token the
-# caller supplies that changes whenever any electrical input that affects the
-# graph changes (board identity/hash, resolved overrides, graph-affecting
-# settings). A caller that holds no such token can derive one from the built
-# network with :func:`network_fingerprint`. A changed revision is a cache miss
-# and rebuilds; an unchanged revision reuses (reuse for unchanged inputs is
-# preserved, never disabled).
+# topology AND every edge value are unchanged. Because the cache stores a whole
+# FactorizedNetwork — which resolves pairs through its terminal map and its node
+# canonicalization (merge aliases) — "unchanged" must also cover the terminal
+# mappings and alias resolution, not just the collapsed edges: the same edges
+# with a terminal pointing at a different node, or a merge alias resolving to a
+# different node, give a different result (Session 13 repair round 2). A key of
+# net/model/pitch alone is not sufficient — the same net name can be rebuilt from
+# a different board, different per-pair/zone overrides, edited copper, or
+# different terminal/alias resolution. The key therefore also carries an
+# immutable *revision*: a token the caller supplies that changes whenever any
+# such input changes (board identity/hash, resolved overrides, graph-affecting
+# settings). :func:`network_fingerprint` derives a complete one from the built
+# network (edges + terminals + aliases) and equals the reused object's
+# ``.fingerprint``. A changed revision is a cache miss and rebuilds; an unchanged
+# revision reuses (reuse for unchanged inputs is preserved, never disabled).
 # ---------------------------------------------------------------------------
 
 
-def network_fingerprint(network: Any) -> str:
-    """A deterministic fingerprint of a network's topology *and* edge values.
+def _canonical_snapshot(network: ResistorNetwork) -> Dict[Hashable, Hashable]:
+    """A complete, immutable copy of a network's node canonicalization.
 
-    Accepts a :class:`~pathminer.core.network.ResistorNetwork` (its
-    equipotential-collapsed ``edge_list`` is used) or a raw ``[(u, v, r), ...]``
-    edge list, and returns a stable hex digest that is independent of edge
-    insertion order and of each edge's endpoint order, but changes when any
-    resistance changes or an edge is added/removed. Suitable as the *revision*
-    component of an :func:`effective_model_key` when the caller has no cheaper
-    immutable token for the electrical inputs. Pure — no I/O.
+    Maps every node the network can resolve — including **merge-only aliases**
+    that appear in no edge and no terminal (e.g. a ``merge("alias", "A")`` where
+    ``"alias"`` is never an edge endpoint) — to its canonical representative at
+    this instant. A :class:`FactorizedNetwork` built from this snapshot resolves
+    exactly the same solve inputs as the live ``network.two_terminal`` did at
+    construction, and keeps doing so after the source network is mutated
+    (Session 13 repair round 2, coordinator group 2).
+
+    The merge aliases live only in the network's union-find, which has no public
+    accessor, so this reads ``network._parent`` defensively (``getattr``) in
+    addition to the public edge/terminal/edge_list node sets. A future public
+    "all known nodes" accessor on ``ResistorNetwork`` would let this drop the
+    private read without changing behaviour.
     """
-    if isinstance(network, ResistorNetwork):
-        edges = network.edge_list()
-    else:
-        edges = [(u, v, float(r)) for (u, v, r) in network]
+    canon: Dict[Hashable, Hashable] = {}
+    for node in getattr(network, "_parent", {}):          # union-find: all aliases
+        canon.setdefault(node, network.canonical(node))
+    for e in network.edges:                               # pre-merge endpoints
+        canon.setdefault(e.u, network.canonical(e.u))
+        canon.setdefault(e.v, network.canonical(e.v))
+    for node in network.terminals.values():               # terminal targets
+        canon.setdefault(node, network.canonical(node))
+    for u, v, _r in network.edge_list():                  # post-merge canonical keys
+        canon.setdefault(u, u)
+        canon.setdefault(v, v)
+    return canon
+
+
+def _identity_digest(
+    edges: Sequence[Tuple[Hashable, Hashable, float]],
+    terminals: Mapping[str, Hashable],
+    canon: Mapping[Hashable, Hashable],
+) -> str:
+    """A deterministic digest of everything a :class:`FactorizedNetwork` uses.
+
+    Covers the three pieces of resolution state a cached factorization depends
+    on, so two networks that would produce a different solve result never share
+    a digest (Session 13 repair round 2, coordinator group 1):
+
+    - the equipotential-collapsed *edges* (topology + values), independent of
+      edge and endpoint order;
+    - the *terminals* name→resolved-node mapping (a terminal name pointing at a
+      different electrical node changes results);
+    - the *canon* alias resolution (how every known key maps to its canonical
+      node — a merged ``"alias"`` resolving to ``A`` vs ``B`` changes results).
+
+    Pure — no I/O.
+    """
     canon_edges = sorted(
         (tuple(sorted((repr(u), repr(v)))), repr(float(r))) for u, v, r in edges
     )
+    term_items = sorted(
+        (repr(name), repr(canon.get(node, node)))
+        for name, node in terminals.items()
+    )
+    # Only NON-identity aliases matter — a node that is its own canonical adds no
+    # resolution state, so omitting it keeps a merge-free network's fingerprint
+    # equal to its raw edge-list fingerprint while genuine aliases still differ.
+    alias_items = sorted((repr(k), repr(v)) for k, v in canon.items() if k != v)
     digest = hashlib.sha256()
+    digest.update(b"EDGES\x00")
     for (end_a, end_b), value in canon_edges:
         digest.update(end_a.encode("utf-8")); digest.update(b"\x1f")
         digest.update(end_b.encode("utf-8")); digest.update(b"\x1f")
         digest.update(value.encode("utf-8")); digest.update(b"\x1e")
+    digest.update(b"TERMINALS\x00")
+    for name, node in term_items:
+        digest.update(name.encode("utf-8")); digest.update(b"\x1f")
+        digest.update(node.encode("utf-8")); digest.update(b"\x1e")
+    digest.update(b"ALIASES\x00")
+    for key, value in alias_items:
+        digest.update(key.encode("utf-8")); digest.update(b"\x1f")
+        digest.update(value.encode("utf-8")); digest.update(b"\x1e")
     return digest.hexdigest()
+
+
+def network_fingerprint(network: Any) -> str:
+    """A deterministic fingerprint of everything a factorization would reuse.
+
+    Accepts a :class:`~pathminer.core.network.ResistorNetwork` or a raw
+    ``[(u, v, r), ...]`` edge list, and returns a stable hex digest that changes
+    when any resistance, edge, **terminal mapping, or merge-alias resolution**
+    changes, but is independent of edge/endpoint order. It therefore equals the
+    :attr:`FactorizedNetwork.fingerprint` of a factorization built from the same
+    network, and is a complete *revision* for :func:`effective_model_key`: using
+    it as the revision cannot reuse a factorization whose edges, terminals, or
+    aliases differ (Session 13 repair round 2). Pure — no I/O.
+
+    (A raw edge list carries no terminals or aliases, so for one the fingerprint
+    reduces to its topology and values.)
+    """
+    if isinstance(network, ResistorNetwork):
+        return _identity_digest(
+            network.edge_list(), network.terminals, _canonical_snapshot(network)
+        )
+    edges = [(u, v, float(r)) for (u, v, r) in network]
+    return _identity_digest(edges, {}, {})
 
 
 def effective_model_key(
@@ -505,9 +577,11 @@ def effective_model_key(
     - *revision* (**required**) is an immutable, hashable token identifying the
       electrical-input state behind the graph — a board hash, a resolved-override
       fingerprint, or :func:`network_fingerprint` of the built network. It MUST
-      change whenever topology or any edge value changes (S8.18). Omitting it or
-      reusing a stale one would reuse a factorization built from different copper
-      and return a wrong resistance, so it has no default.
+      change whenever the topology, any edge value, the terminal mapping, or the
+      merge-alias resolution changes (S8.18) — ``network_fingerprint`` covers all
+      of these. Omitting it or reusing a stale one would reuse a factorization
+      built from different copper (or different endpoint resolution) and return a
+      wrong resistance, so it has no default.
 
     Two analyses share one factorization only when all four components match.
     """
