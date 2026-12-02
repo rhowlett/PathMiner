@@ -4,8 +4,8 @@
 - AI / model / speed / effort: Claude / claude-sonnet-5 / not-applicable / high
 - Branch / worktree: `ai/session-14-claude-report-registry`
 - Base commit: `2c3fe07341f8696a093e5ed6df555bbaa74b3c2e` (coordinator-supplied, prerequisites Session 09 + Session 10 integrated)
-- Final commit: `7e905e95137a2e0a2ac32943b407a0b675935e26` (repair round 1 implementation; round 1's implementation commit was `196cb85`)
-- Patch or commit checksum: n/a (commits on the session branch: `196cb85` round 1 impl, `df6b7ce` round 1 handoffs, `7e905e9` repair round 1 impl, plus this handoff update)
+- Final commit: `71f8b2ff7e3a61c429f6680938ca658ad9f0c138` (repair round 2 implementation)
+- Patch or commit checksum: n/a (commits on the session branch: `196cb85` round 1 impl, `df6b7ce` round 1 handoffs, `7e905e9` repair round 1 impl, `2ba76d3` repair round 1 handoffs, `71f8b2f` repair round 2 impl, plus this handoff update)
 
 ## Objective
 
@@ -84,6 +84,64 @@ reproduction; all four are fixed here with failing-first regression tests
    not `copy.deepcopy` — `MappingProxyType` cannot be deep-copied), so one
    renderer's mutation can never leak into another's output or make the
    result depend on the requested format order.
+
+## Repair round 2 (coordinator review)
+
+The coordinator's round-2 review confirmed round 1's four fixes are accepted
+and must be preserved, and found three new defects, all in
+`pathminer/report/render.py`; all three are fixed here with failing-first
+regression tests (7 new, all in `tests/test_renderers.py`).
+
+1. **Markdown escaping context bug.** Net names were rendered as
+   `` `{_md_escape(name)}` `` — backslash-escaping a value and then wrapping it
+   in a fixed single-backtick pair. CommonMark readers never process
+   backslash escapes *inside* a code span (the content between matching
+   backtick runs is taken literally), so a net named `"NET|A"` showed a
+   visible literal backslash before the pipe, and a net named `` "NET`A" ``
+   broke the span open early at its own embedded backtick.  Separately,
+   `_md_escape` did not escape underscore or angle brackets, so a warning like
+   `"_literal_ and <tag>signal</tag>"` could be reinterpreted as emphasis or
+   raw HTML outside of a code span. Fixed: a new `_md_code_span(value)`
+   implements CommonMark's own writer-side-safe algorithm — choose a
+   backtick-run delimiter strictly longer than any backtick run already
+   present in the content, and pad with a single space on any side that
+   touches a leading/trailing backtick — so net names never need backslash
+   escaping at all; `_md_escape` now also covers underscore and angle
+   brackets. Verified independently: `tests/test_renderers.py` adds
+   standalone, non-circular reimplementations of CommonMark's reader-side
+   rules (`_commonmark_unescape`, `_commonmark_code_spans`), deliberately not
+   reusing `_md_escape`/`_md_code_span`, and uses them to round-trip the
+   actual rendered Markdown rather than merely asserting the implementation's
+   own escaped string is present.
+2. **PDF font encoding mismatch.** `_pdf_textify` passed any character below
+   U+0100 straight through on the assumption it would be read as Latin-1, but
+   the Courier font object declared no `/Encoding`, so a conforming reader
+   applies Courier's built-in StandardEncoding to high-bit bytes instead —
+   which disagrees with Latin-1 across the whole 0x80–0xFF range, producing
+   wrong glyphs for any accented character. Fixed: the font object now
+   declares `/Encoding /WinAnsiEncoding` (PDF's predefined encoding equal to
+   cp1252), and `_pdf_textify`'s safe pass-through range was narrowed from
+   "anything below U+0100" to exactly the two sub-ranges WinAnsi and Latin-1
+   agree on (`0x20-0x7E`, `0xA0-0xFF`); the already-accepted `"Ω" -> "Ohm"`
+   transliteration (outside both ranges) is unaffected. Verified
+   independently: tests decode the extracted `Tj` strings under the font's
+   *actually-declared* encoding, not solely as raw Latin-1, so the test would
+   fail if the declared encoding and the pass-through range ever disagreed
+   again.
+3. **PDF expand-before-wrap ordering bug.** `render_pdf` wrapped
+   `render_text`'s original, un-expanded Unicode text, and only ran
+   `_pdf_textify` per already-wrapped physical line inside
+   `_pdf_page_stream`. A character that expands to several drawn characters
+   (an NFKD decomposition, or a `\uXXXX` escape) was measured at its
+   pre-expansion width when the wrap width was decided, so content that fit
+   the 96-column wrap pre-expansion (e.g. 40× "電", or 50× "Ω") could balloon
+   post-expansion and overflow or clip off the page. Fixed: `_pdf_textify` now
+   runs exactly once per logical line inside `render_pdf`, before
+   `_paginate`/wrapping ever runs, so the wrap-width measurement reflects the
+   actual post-expansion glyph count. Verified: new tests assert every
+   extracted PDF text-stream line stays within `_PDF_WRAP_COLUMNS`, and that
+   the full expanded content (`"電" * 40`, `"Ohm" * 50`) survives intact
+   across wrapped/paginated lines.
 
 ## What this session builds
 
@@ -167,8 +225,8 @@ reproduction; all four are fixed here with failing-first regression tests
 
 | Command | Exit | Result |
 |---|---|---|
-| `python3 -m pytest tests/test_report_registry.py tests/test_renderers.py` | 0 | 64 passed (43 + 21 — round 1's 45 plus 19 repair-round-1 regression tests) |
-| `python3 -m pytest` | 0 | 1121 passed, 1 warning (baseline 1057 + 64, 0 regressions; the 1 warning is `tests/test_bundle.py`'s pre-existing, deliberate zipfile duplicate-name `UserWarning`, unrelated to this session) |
+| `python3 -m pytest tests/test_report_registry.py tests/test_renderers.py` | 0 | 71 passed (43 + 28 — round 1's 45 plus 19 repair-round-1 plus 7 repair-round-2 regression tests) |
+| `python3 -m pytest` | 0 | 1128 passed, 1 warning (baseline 1057 + 71, 0 regressions; the 1 warning is `tests/test_bundle.py`'s pre-existing, deliberate zipfile duplicate-name `UserWarning`, unrelated to this session) |
 | `python3 tools/pcb_trace_resistance.py --selftest` | 0 | 118/118 (v0.13 numerical behavior preserved; this session never imports or edits `tools/pcb_trace_resistance.py`) |
 
 ## Key decisions
@@ -214,6 +272,23 @@ reproduction; all four are fixed here with failing-first regression tests
   `copy.deepcopy` (`MappingProxyType` cannot be deep-copied) — so one
   renderer's mutation can never leak into another's output or make the
   result depend on the requested format order (repair round 1).
+- Net names in Markdown use a dedicated `_md_code_span` implementing
+  CommonMark's own code-span delimiter algorithm, not `_md_escape` wrapped in
+  a fixed backtick pair — CommonMark code spans are never subject to
+  backslash-escape processing, so the latter was unsound by construction for
+  any net name containing `|` or `` ` `` (repair round 2).
+- `render_pdf`'s font declares `/Encoding /WinAnsiEncoding`, and
+  `_pdf_textify`'s safe-pass-through range is exactly the WinAnsi/Latin-1
+  overlap (`0x20-0x7E`, `0xA0-0xFF`) rather than "anything below U+0100" —
+  Courier has no built-in Unicode mapping and, with no `/Encoding` declared,
+  a reader falls back to StandardEncoding, which disagrees with Latin-1
+  across `0x80-0xFF` (repair round 2).
+- `_pdf_textify` runs once per logical line inside `render_pdf`, before
+  wrapping/pagination, not per already-wrapped physical line inside
+  `_pdf_page_stream` — a character that expands to several drawn characters
+  must be measured at its expanded width when the wrap width is decided, or
+  content that fits pre-expansion can overflow the page post-expansion
+  (repair round 2).
 
 ## Known issues / deferred
 
@@ -232,6 +307,11 @@ reproduction; all four are fixed here with failing-first regression tests
   `null` preservation, literal-content/PDF-character fidelity, populated
   provenance rendering, registration/template/renderer mutation boundaries)
   — see "Repair round 1" above for detail and failing-first test names.
+- **Repair round 2 resolved:** all three coordinator findings (Markdown
+  code-span safety, PDF font-encoding mismatch, PDF expand-before-wrap
+  ordering), all confined to `pathminer/report/render.py` — see "Repair
+  round 2" above for detail and failing-first test names. Round 1's four
+  fixes are confirmed preserved.
 
 ## Dependent-session impact
 
@@ -251,8 +331,8 @@ reproduction; all four are fixed here with failing-first regression tests
 
 ## Recommended next action
 
-Coordinator integration review (repair round 1 addressed). ARCH-008 and
-AUTO-005 fully demonstrated; AUTO-003 implemented and internally verified
-but recommended to stay open until a CLI and a GUI report surface both
-consume `pathminer.report`. Only the coordinator marks a session integrated
-or a punch item closed.
+Coordinator integration review (repair rounds 1 and 2 both addressed).
+ARCH-008 and AUTO-005 fully demonstrated; AUTO-003 implemented and
+internally verified but recommended to stay open until a CLI and a GUI
+report surface both consume `pathminer.report`. Only the coordinator marks
+a session integrated or a punch item closed.
